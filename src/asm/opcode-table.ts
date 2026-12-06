@@ -26,6 +26,9 @@
 //   every other mnemonic in these tables is in MNEMONICS.
 // - ED 70 is the flag-only "IN (C)" form the CPU executes but the assembler
 //   has no syntax for; it is kept as mnemonic 'IN' with no operands.
+// - ED 72/7a are model extensions: SBC/ADC HL,SP (real hardware leaves them
+//   unassigned — SBC/ADC HL,rr exist only for BC/DE/HL). Kept consistent
+//   across this table, the CPU's ed.ts and the assembler's `sbc hl,sp`.
 // - Address-like immediates carry addr:true (JP nn, CALL nn, the JR/DJNZ
 //   displacement, LD (nn),… / LD …,(nn)). Whether the renderer resolves them
 //   to labels or wraps them in parentheses is the disassembler's call; the
@@ -362,7 +365,9 @@ export const INDEXED_16BIT: readonly number[] = [
 export function indexedHasDisp(op: number): boolean {
   op &= 0xff;
   if (op === 0x76) return false;
-  if (op >= 0x80) return (op & 7) === 6;
+  // ALU with the (HL) slot exists only in 0x80-0xBF; the 0xC0-0xFF siblings
+  // with (op & 7) === 6 are ALU A,n (immediate) and take no displacement.
+  if (op >= 0x80) return op <= 0xbf && (op & 7) === 6;
   if (op === 0x34 || op === 0x35 || op === 0x36) return true;
   return op >= 0x40 && ((op & 7) === 6 || ((op >> 3) & 7) === 6);
 }

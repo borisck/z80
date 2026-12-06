@@ -133,6 +133,12 @@ function execMisc(cpu: Z80, op: number): number {
       return 4;
     }
     case 0xc9: cpu.pc = cpu.pop(); return 10; // RET
+    case 0xcd: { // CALL nn — sits in the PUSH slot (0xcd & 7 === 5)
+      const nn = cpu.fetch16();
+      cpu.push(cpu.pc);
+      cpu.pc = nn;
+      return 17;
+    }
     case 0xe3: { // EX (SP),HL
       const mem = cpu.read16(cpu.sp);
       cpu.write16(cpu.sp, cpu.hl);
@@ -208,11 +214,13 @@ export function execMain(cpu: Z80, op: number): number {
       return 6;
     }
     case 0x07: cpu.rlca(); return 4;
-    case 0x08: { // EX AF,AF'
+    case 0x08: { // EX AF,AF' — swap both registers; f is masked to the
+      // flag nibble (the model's low nibble is always 0).
       const t = cpu.a;
+      const tf = cpu.f;
       cpu.a = (cpu.af2 >> 8) & 0xff;
-      cpu.af2 = (t << 8) | (cpu.f & 0xf0);
       cpu.f = cpu.af2 & 0xf0;
+      cpu.af2 = (t << 8) | (tf & 0xf0);
       return 4;
     }
     case 0x09: case 0x19: case 0x29: case 0x39: // ADD HL,rr

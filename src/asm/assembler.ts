@@ -666,6 +666,35 @@ function encodeInstr(
       if (s.kind === 'reg' && !s.alt && s.upper === 'HL') return [0xf9];
     }
 
+    // LD IX,nn / LD IY,nn, LD (nn),IX|IY and LD IX|IY,(nn) — the indexed
+    // counterparts of the rr,nn / (nn),rr / rr,(nn) groups (DD/FD 21/22/2a in
+    // opcode-table.ts's INDEXED_16BIT; same encodings the CPU executes).
+    const dPre = idxPrefixOf(d);
+    const sPre = idxPrefixOf(s);
+    if (dPre !== null && s.kind === 'imm') {
+      const v = immW(s);
+      if (v === null) return null;
+      const out = [dPre, 0x21];
+      push16(out, v);
+      return out;
+    }
+    if (d.kind === 'mem' && d.base === 'NN' && sPre !== null) {
+      if (!d.disp) return bad('LD (nn),… needs an address', d);
+      const v = imm16(d.disp, ctx);
+      if (v === null) return null;
+      const out = [sPre, 0x22];
+      push16(out, v);
+      return out;
+    }
+    if (s.kind === 'mem' && s.base === 'NN' && dPre !== null) {
+      if (!s.disp) return bad('LD …,(nn) needs an address', s);
+      const v = imm16(s.disp, ctx);
+      if (v === null) return null;
+      const out = [dPre, 0x2a];
+      push16(out, v);
+      return out;
+    }
+
     // LD rr,nn — only when the source is an immediate; `ld hl,(nn)` must
     // fall through to the memory form below.
     const dPair = pairOf(d);
@@ -684,7 +713,9 @@ function encodeInstr(
       if (v === null) return null;
       const p = pairOf(s);
       if (p !== undefined) {
-        const out = [0xed, 0x43 + p * 0x10];
+        // HL is the odd one out: the canonical form is the shorter main-table
+        // 0x22 nn nn (ED 63 is a duplicate of it); BC/DE/SP use ED 43/53/73.
+        const out = p === 2 ? [0x22] : [0xed, 0x43 + p * 0x10];
         push16(out, v);
         return out;
       }
@@ -702,7 +733,9 @@ function encodeInstr(
       if (v === null) return null;
       const p = pairOf(d);
       if (p !== undefined) {
-        const out = [0xed, 0x4b + p * 0x10];
+        // Same HL exception: canonical LD HL,(nn) is the shorter 0x2a nn nn
+        // (ED 6b is a duplicate of it); BC/DE/SP use ED 4b/5b/7b.
+        const out = p === 2 ? [0x2a] : [0xed, 0x4b + p * 0x10];
         push16(out, v);
         return out;
       }
@@ -815,6 +848,13 @@ function encodeInstr(
     const dPre = d === undefined ? null : idxPrefixOf(d);
     const dHL = d !== undefined && d.kind === 'reg' && !d.alt && d.upper === 'HL';
     if (dPre !== null || dHL) {
+      // ADD IX,IX / ADD IY,IY = DD/FD 29: the index registers have no pair
+      // selector, so they are special-cased before the pair lookup.
+      if (dPre !== null && s !== undefined && s.kind === 'reg' && !s.alt &&
+          ((dPre === 0xdd && s.upper === 'IX') || (dPre === 0xfd && s.upper === 'IY'))) {
+        if (mn !== 'ADD') return bad('no such ADC/SBC form', d);
+        return [dPre, 0x29];
+      }
       const p = pairOf(s);
       if (p === undefined) return bad(`${dPre !== null ? 'IX/IY' : 'HL'} pair expected`, s);
       if (dPre !== null) return mn === 'ADD' ? [dPre, 0x09 + p * 0x10] : bad('no such ADC/SBC form', d);

@@ -98,6 +98,20 @@ Design rules:
       DD CB / FD CB fetch order is displacement-then-op, `DD/FD B0`-style ALU
       opcodes no longer fetch a bogus displacement, DD/FD 76 consumes none,
       and DD 21 / DD 22 / FD 2A now operate on IX/IY (were LD BC,nn etc.).
+- [x] *Post-M2 fixes (found while writing the M5 test suites):* `opcodes.ts` —
+      `CALL nn` no longer falls through to the PUSH case (explicit fetch16 +
+      push pc, 17 T); `EX AF,AF'` captures the old F before writing af2 so the
+      flag register actually swaps. `idx.ts` — `ADD IX,IX` uses IX (was getPair
+      = HL); `LD (IX+d),r` writes the indexed address (was `(HL)`); the
+      `usesMemSlot` heuristic is now explicit so `DD 30/32/33/37` (JR NC /
+      LD (nn),A / INC SP / SCF) delegate to `execMain` without fetching a bogus
+      displacement. `ed.ts` — repeated blocks with a zero counter run exactly
+      one iteration (16 T) instead of 65536/256 via do-while. `assembler.ts` —
+      added the indexed 16-bit LD forms `LD IX,nn` / `LD (nn),IX` /
+      `LD IX,(nn)` (DD/FD 21/22/2a) and `ADD IX,IX` / `ADD IY,IY` (DD/FD 29),
+      which `INDEXED_16BIT` and the CPU already supported but `encodeInstr`
+      could not emit; `LD (nn),HL` / `LD HL,(nn)` now use the canonical shorter
+      main-table 0x22/0x2a instead of the ED 63/6b duplicates.
 
 ### M2 — Assembler
 - [x] `src/asm/tokens.ts` — tokenizer (labels, mnemonics, registers, hex/bin
@@ -168,11 +182,18 @@ verifiable on its own before the next one starts.
 - [ ] `#status`: errors from assembler (line numbers) or "halted at 0x…".
 
 ### M5 — Tests
-- [ ] `test/cpu.test.ts` — hand-written golden sequences per opcode family
-      (result + flags + T-costs); edge cases: DAA after subtraction, INC/DEC
-      flags, block instructions with BC=0, stack wrap.
-- [ ] `test/assembler.test.ts` — labels, forward refs, directives, error
-      reporting.
+- [x] `test/cpu.test.ts` (+ `test/cpu-prefixes.test.ts`, `test/helpers.ts`) —
+      hand-written golden sequences per opcode family (result + flags +
+      T-costs); edge cases: DAA after subtraction, INC/DEC flags, block
+      instructions with BC=0, DD/FD delegation, EX AF,AF' flag swap. Found the
+      post-M1/post-M2 CPU fixes listed above.
+- [x] `test/assembler.test.ts` (+ `test/tokens.test.ts`) — golden encodings
+      for all three tables, labels, forward refs, expressions, directives,
+      error reporting; tokenizer kinds/vocabulary.
+- [x] `test/opcode-table.test.ts` — structural invariants (null sets, len vs
+      operand bytes, flag groups, vocabulary gaps) and a CPU cross-check:
+      every MAIN/CB/ED entry (plus DD/FD and DD CB forms) executes with a PC
+      delta equal to the table's `len`.
 - [ ] `test/disasm.test.ts` — round-trip: assemble → disassemble → compare
       mnemonics for a corpus of programs.
 

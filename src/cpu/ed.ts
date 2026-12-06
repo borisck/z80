@@ -10,7 +10,9 @@
 // - Block-instruction flags: P/V = (counter != 0) after decrement; N reset,
 //   all other flags preserved (undocumented X/Y effects of LDI/INx/OUTx are
 //   not modeled). Repeated forms cost 21 T per iteration except the last
-//   (16 T); single-shot IND/OUTD use 16 T (some tables cite 18).
+//   (16 T); single-shot IND/OUTD use 16 T (some tables cite 18). A zero
+//   counter still runs exactly one iteration (the real Z80 wraps it
+//   afterwards); otherwise the loop runs until the counter reaches 0.
 // - Undocumented X/Y: ADC/SBC HL,rr from bits 3/5 of the result's high byte;
 //   CPI/CPD from bits 3/5 of the memory operand.
 
@@ -171,11 +173,12 @@ export function execEd(cpu: Z80): number {
     case 0xa8: ldStep(cpu, -1); return 16; // LDD
     case 0xb0: case 0xb8: { // LDIR / LDDR
       const dir = op === 0xb0 ? 1 : -1;
+      const iters = cpu.bc === 0 ? 1 : cpu.bc; // zero counter: one iteration
       let t = 0;
-      do {
+      for (let i = 0; i < iters; i++) {
         ldStep(cpu, dir);
-        t += cpu.bc !== 0 ? 21 : 16;
-      } while (cpu.bc !== 0);
+        t += i === iters - 1 ? 16 : 21;
+      }
       return t;
     }
     // --- Block searches: CPI/CPD/CPIR/CDDR ---
@@ -183,12 +186,12 @@ export function execEd(cpu: Z80): number {
     case 0xa9: cpStep(cpu, -1); return 16; // CPD
     case 0xb1: case 0xb9: { // CPIR / CPDR
       const dir = op === 0xb1 ? 1 : -1;
+      const iters = cpu.bc === 0 ? 1 : cpu.bc; // zero counter: one iteration
       let t = 0;
-      for (;;) {
+      for (let i = 0; i < iters; i++) {
         const matched = cpStep(cpu, dir);
-        const more = !matched && cpu.bc !== 0;
-        t += more ? 21 : 16;
-        if (!more) break;
+        if (matched || i === iters - 1) { t += 16; break; }
+        t += 21;
       }
       return t;
     }
@@ -197,11 +200,12 @@ export function execEd(cpu: Z80): number {
     case 0xaa: inStep(cpu, -1); return 16; // IND
     case 0xb2: case 0xba: { // INIR / INDR
       const dir = op === 0xb2 ? 1 : -1;
+      const iters = cpu.b === 0 ? 1 : cpu.b; // zero counter: one iteration
       let t = 0;
-      do {
+      for (let i = 0; i < iters; i++) {
         inStep(cpu, dir);
-        t += cpu.b !== 0 ? 21 : 16;
-      } while (cpu.b !== 0);
+        t += i === iters - 1 ? 16 : 21;
+      }
       return t;
     }
     // --- Block output: OUTI/OUTD/OTIR/OTDR ---
@@ -209,11 +213,12 @@ export function execEd(cpu: Z80): number {
     case 0xab: outStep(cpu, -1); return 16; // OUTD
     case 0xb3: case 0xbb: { // OTIR / OTDR
       const dir = op === 0xb3 ? 1 : -1;
+      const iters = cpu.b === 0 ? 1 : cpu.b; // zero counter: one iteration
       let t = 0;
-      do {
+      for (let i = 0; i < iters; i++) {
         outStep(cpu, dir);
-        t += cpu.b !== 0 ? 21 : 16;
-      } while (cpu.b !== 0);
+        t += i === iters - 1 ? 16 : 21;
+      }
       return t;
     }
     default:

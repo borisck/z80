@@ -7,8 +7,11 @@
 //   register-code 6 remapped to (IX+d)/(IY+d);
 // - delegates everything else to execMain unchanged.
 //
-// T-states: prefixed instructions cost the base cost + 4 T, except the cases
-// with their own published costs (see the switch below). Simplifications:
+// T-states: the explicit 16-bit cases below have their own published costs;
+// instructions re-executed through execMainIdx (the LD/ALU/INC/DEC/LD n
+// groups, including non-memory ops delegated within those ranges) cost the
+// base cost + 4 T. Everything else is handed to execMain unchanged and keeps
+// the unprefixed cost. Simplifications:
 // - DD/FD + 0x76 (HALT): executed as a timing-only NOP (4 T); HALT is not
 //   reachable through an index prefix on this model.
 // - Undefined DD/FD opcodes fall through to execMain, which has a guard for
@@ -68,11 +71,13 @@ function execMainIdx(cpu: Z80, prefix: 0xdd | 0xfd, op: number): number {
   if (op === 0x76) return 4;
   // Code 6 in either operand position means the (HL) slot, which becomes
   // (IX+d)/(IY+d); instructions without a memory slot behave as unprefixed.
-  // For ALU opcodes (0x80-0xBF) only the low 3 bits select the source — a 6
-  // in the fn field (e.g. 0xB0 = OR B) is not a memory operand.
-  const usesMemSlot = op >= 0x80
-    ? (op & 7) === 6
-    : (op & 7) === 6 || ((op >> 3) & 7) === 6;
+  // Only the LD/ALU/INC/DEC/LD n groups have a slot: 0x34/0x35/0x36 (rrr
+  // field 6), the LD group 0x40-0x7F, and ALU 0x80-0xBF with fn 6. Neighbours
+  // like 0x30 (JR NC) / 0x32 (LD (nn),A) / 0x33 (INC SP) / 0x37 (SCF) share
+  // the rrr-field value but are not memory ops — they must delegate.
+  const usesMemSlot = op === 0x34 || op === 0x35 || op === 0x36 ||
+    (op >= 0x80 && op <= 0xbf && (op & 7) === 6) ||
+    (op >= 0x40 && op <= 0x7f && ((op & 7) === 6 || ((op >> 3) & 7) === 6));
   if (!usesMemSlot) {
     // Same semantics as the unprefixed instruction, +4 T for the prefix.
     return execMain(cpu, op) + 4;
@@ -92,8 +97,9 @@ function execMainIdx(cpu: Z80, prefix: 0xdd | 0xfd, op: number): number {
     return 19;
   }
   // LD (IX+d),r — memory is the destination ((op >> 3) & 7 === 6),
-  // source register is op & 7.
-  setRegOrHL(cpu, 6, regOrHL(cpu, op & 7));
+  // source register is op & 7. Write through the indexed address directly:
+  // setRegOrHL(cpu, 6, …) would target (HL) instead.
+  cpu.write8(addr, regOrHL(cpu, op & 7));
   return 19;
 }
 
@@ -119,8 +125,11 @@ export function execIndexed(cpu: Z80, prefix: 0xdd | 0xfd): number {
       setIdx(cpu.read16(nn));
       return 20;
     }
-    case 0x09: case 0x19: case 0x29: case 0x39: // ADD IX,rr (0x29: ADD IX,IX)
+    case 0x09: case 0x19: case 0x39: // ADD IX,BC / DE / SP
       addhlIdx(cpu, prefix, getPair(cpu, (op >> 4) & 3));
+      return 15;
+    case 0x29: // ADD IX,IX — the rrr field would select HL, not the index
+      addhlIdx(cpu, prefix, getIdx());
       return 15;
     case 0x23: // INC IX (no flags)
       setIdx((getIdx() + 1) & 0xffff);
