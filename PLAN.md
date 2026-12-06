@@ -26,7 +26,7 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | Entry point / UI wiring (`src/main.ts`) | ❌ missing — build expects it |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
 | Disassembler (`src/disasm.ts`) | ❌ missing |
-| Tests (`test/`) | ❌ missing |
+| Tests (`test/`) | ✅ 327 passing (CPU, assembler, opcode table); disasm suite lands in M3 |
 
 ## Architecture
 
@@ -130,40 +130,55 @@ Design rules:
 
 ### M3 — Disassembler (`src/disasm.ts`)
 
-Split into four substeps — decode core, operand rendering, label resolution,
-and the bulk/range API the memory pane needs — so each stays small and is
-verifiable on its own before the next one starts.
+Split into three substeps — single-instruction disassembly (decode + render),
+label resolution, and the bulk/range API the memory pane needs. Each substep
+runs the same three phases, so building, testing, and bug-fixing stay separate
+and each substep is verifiable on its own before the next starts:
 
-- [ ] **M3.1 — single-instruction decode.** `decodeAt(read, addr)` →
-      structured result `{ entry, operandBytes, len }` (or an undefined
-      marker): MAIN lookup via `mainEntry()`; CB/ED paths via
-      `cbEntry()`/`edEntry()` after the prefix byte; DD/FD paths composed
-      from `INDEXED_16BIT`, `indexedHasDisp()` and the DD CB / FD CB
-      sub-prefix (displacement fetched *before* the op byte, mirroring
-      `execMainIdx()` in `idx.ts`). `len` always covers every prefix byte
-      consumed. Verified by an ad-hoc sweep of known encodings (same style
-      as M2's table verification).
-- [ ] **M3.2 — operand rendering.** Turn the structured decode into mnemonic
-      text: reg8 names (code 6 = `(HL)`, `(IX+d)`/`(IY+d)` under a DD/FD
-      prefix with the displacement byte rendered), pair names, cc names, bit
-      indices, little-endian imm16, `rel8` target = PC + len + d, fixed
-      tokens. Undefined opcodes render as raw hex bytes so the memory pane
-      never shows a hole — including a lone prefix whose following byte is
-      undefined.
-- [ ] **M3.3 — label resolution.** Accept the optional `labels` map returned
+1. **Implement** (no tests) — build on the existing shared-table helpers
+   (`mainEntry`/`cbEntry`/`edEntry`/`INDEXED_16BIT`/`indexedHasDisp`); never
+   re-derive lengths or op semantics, or the table drift the shared module
+   exists to prevent comes back. Exit = `npm run typecheck` green.
+2. **Test** — write expectations from the spec (the opcode table, plus
+   round-trip against the already-golden-tested assembler), *not* by
+   snapshotting the implementation's output — that just freezes bugs. Tests
+   accumulate into `test/disasm.test.ts`. Exit = suite passes, or a list of
+   failures handed to phase 3.
+3. **Fix** — triage each failure (disasm bug vs. wrong expectation, checked
+   against hardware/table); fix src or tests; re-run until green.
+
+- [ ] **M3.1 — single-instruction disassembly (decode + render).**
+      `disasmOne(read, addr)` → `{ text, len }`; the structured decode
+      (`{ entry, operandBytes, len }`) stays internal since its only consumer
+      is the renderer. MAIN lookup via `mainEntry()`; CB/ED paths via
+      `cbEntry()`/`edEntry()` after the prefix byte; DD/FD paths composed from
+      `INDEXED_16BIT`, `indexedHasDisp()` and the DD CB / FD CB sub-prefix
+      (displacement fetched *before* the op byte, mirroring `execMainIdx()` in
+      `idx.ts`). `len` always covers every prefix byte consumed. Render reg8
+      names (code 6 = `(HL)`, `(IX+d)`/`(IY+d)` under a DD/FD prefix with the
+      displacement byte rendered), pair names, cc names, bit indices,
+      little-endian imm16, `rel8` target = addr + len + d, fixed tokens.
+      Undefined opcodes render as raw hex bytes so the memory pane never shows
+      a hole — including a lone prefix whose following byte is undefined.
+      *Phase-2 focus:* golden single-instruction text from the table (incl.
+      the irregular entries), rel8-base cases, DD CB displacement-before-op
+      ordering, undefined / lone-prefix rendering.
+- [ ] **M3.2 — label resolution.** Accept the optional `labels` map returned
       by `assemble()` (labels + EQU symbols); build an address→name reverse
       lookup and resolve every `addr:true` operand (JP/CALL nn, JR/DJNZ
       targets, LD (nn),…) to its label when known, hex otherwise. Hex format
       documented in the module header, consistent with the table's `00h`-style
-      RST operands.
-- [ ] **M3.4 — range API for the memory pane.** `disasmRange(read, start,
+      RST operands. *Phase-2 focus:* known label → name, unknown → hex, EQU
+      symbols, and both labels-on / labels-off output modes.
+- [ ] **M3.3 — range API for the memory pane.** `disasmRange(read, start,
       end)` → `{ addr, text, len }[]` covering a window, so M4 can render the
       `.dis` column, mark instruction starts (highlight the one at PC) and
       tag already-run bytes (`.executed`). Memory access goes through a
       `read8`-style reader (callback or `Uint8Array`) rather than the `Z80`
-      class directly, so tests can decode a plain assembled buffer. Quick
-      sanity check against assembled programs here; the full
-      assemble→disassemble round-trip corpus stays in M5.
+      class directly, so tests can decode a plain assembled buffer.
+      *Phase-2 focus:* a quick round-trip sanity pass (assemble → disassemble
+      → re-assemble → identical bytes) plus window-boundary cases (an
+      instruction straddling `end`); the exhaustive corpus stays in M5.
 
 ### M4 — UI wiring (`src/main.ts`)
 - [ ] Load: prefill `#source` with a starter program (e.g. clear screen /
@@ -194,8 +209,9 @@ verifiable on its own before the next one starts.
       operand bytes, flag groups, vocabulary gaps) and a CPU cross-check:
       every MAIN/CB/ED entry (plus DD/FD and DD CB forms) executes with a PC
       delta equal to the table's `len`.
-- [ ] `test/disasm.test.ts` — round-trip: assemble → disassemble → compare
-      mnemonics for a corpus of programs.
+- [ ] `test/disasm.test.ts` — exhaustive assemble→disassemble round-trip
+      corpus, extending the per-substep tests landed during M3: assemble →
+      disassemble → re-assemble → identical bytes over a broad program set.
 
 ### M6 — Polish
 - [ ] Run-to-breakpoint with step-count cap; keyboard shortcuts (F5 run,
@@ -220,6 +236,6 @@ verifiable on its own before the next one starts.
 M1 and M2 are done: CPU core + handlers (with post-M1/M2 encoding fixes),
 tokenizer, two-pass assembler, and the shared opcode table all typecheck; the
 table passed an ad-hoc consistency sweep against `encodeInstr`, `MNEMONICS`
-and the CPU flag behaviour. Next: **M3** — `src/disasm.ts`, split into four
-substeps: decode core (M3.1), operand rendering (M3.2), label resolution
-(M3.3), range API for `#mem-view` (M3.4). M4–M6 follow in order.
+and the CPU flag behaviour. Next: **M3** — `src/disasm.ts`, split into three
+substeps (single-instruction disassembly, label resolution, range API), each
+run through the implement → test → fix phases. M4–M6 follow in order.
