@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Z80 Step-by-Step</title>
+<style>
+  :root {
+    --bg: #14161a; --panel: #1d2127; --panel2: #232830; --line: #313845;
+    --fg: #d7dde6; --dim: #8b96a5; --accent: #4da3ff; --good: #58c472;
+    --warn: #e5b94e; --bad: #e5636e; --pc: #2b3f2e;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 14px/1.45 system-ui, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: .5px; }
+  button {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: #1d3a5c; border-color: #2f5d8f; }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { margin-left: auto; color: var(--dim); font-family: ui-monospace, monospace; font-size: 12px; }
+  main {
+    display: grid; gap: 12px; padding: 12px;
+    grid-template-columns: minmax(320px, 1fr) 340px minmax(360px, 1.2fr);
+    height: calc(100vh - 53px);
+  }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 760px)  { main { grid-template-columns: 1fr; height: auto; } }
+  section {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  section h2 {
+    margin: 0; padding: 8px 12px; font-size: 12px; text-transform: uppercase;
+    letter-spacing: 1px; color: var(--dim); border-bottom: 1px solid var(--line);
+  }
+  textarea#source {
+    flex: 1; min-height: 220px; resize: none; border: 0; outline: 0;
+    background: var(--panel); color: var(--fg); padding: 10px 12px;
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    tab-size: 4; white-space: pre;
+  }
+  #asm-out {
+    border-top: 1px solid var(--line); padding: 6px 12px; max-height: 130px;
+    overflow: auto; font: 12px ui-monospace, monospace; color: var(--dim);
+    white-space: pre-wrap;
+  }
+  #asm-out .err { color: var(--bad); }
+  #asm-out .ok { color: var(--good); }
+
+  #cpu-pane .body { padding: 10px 12px; overflow: auto; }
+  table#registers { border-collapse: collapse; width: 100%; font-family: ui-monospace, monospace; }
+  table#registers td { padding: 3px 8px; border-bottom: 1px solid var(--line); }
+  table#registers td.name { color: var(--dim); width: 46px; }
+  table#registers td.val { text-align: right; }
+  table#registers td.pair { color: var(--warn); }
+  #flags { display: flex; gap: 6px; margin: 12px 0; flex-wrap: wrap; }
+  .flag {
+    width: 40px; text-align: center; border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 0; font-family: ui-monospace, monospace; background: var(--panel2);
+  }
+  .flag .bit { font-size: 15px; font-weight: 700; }
+  .flag.set .bit { color: var(--good); }
+  .flag.clear .bit { color: var(--dim); }
+  .flag .lab { font-size: 10px; color: var(--dim); }
+  #misc { color: var(--dim); font: 12px ui-monospace, monospace; }
+
+  #mem-pane .body { flex: 1; overflow: auto; font: 12.5px/1.55 ui-monospace, monospace; }
+  .mrow { display: flex; white-space: pre; cursor: pointer; }
+  .mrow:hover { background: #262c35; }
+  .mrow.pc { background: var(--pc); }
+  .mrow.pc .addr { color: var(--good); font-weight: 700; }
+  .mrow.bp .addr::before { content: '\25CF '; color: var(--bad); }
+  .mrow .addr { color: var(--accent); width: 62px; flex: none; }
+  .mrow .bytes { color: var(--fg); width: 190px; flex: none; }
+  .mrow .bytes .cur { color: var(--good); font-weight: 700; }
+  .mrow .dis { color: var(--dim); }
+  .mrow.executed .dis { color: var(--fg); }
+  .hint { padding: 6px 12px; color: var(--dim); font-size: 11px; border-top: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Z80 Step-by-Step</h1>
+  <button id="btn-assemble" class="primary">Assemble</button>
+  <button id="btn-reset">Reset</button>
+  <button id="btn-step">Step</button>
+  <button id="btn-run">Run</button>
+  <span id="status"></span>
+</header>
+<main>
+  <section id="src-pane">
+    <h2>Assembly Source</h2>
+    <textarea id="source" spellcheck="false"></textarea>
+    <div id="asm-out"></div>
+  </section>
+  <section id="cpu-pane">
+    <h2>CPU State</h2>
+    <div class="body">
+      <table id="registers"></table>
+      <div id="flags"></div>
+      <div id="misc"></div>
+    </div>
+  </section>
+  <section id="mem-pane">
+    <h2>Memory &amp; Disassembly</h2>
+    <div class="body" id="mem-view"></div>
+    <div class="hint">Click a row to toggle a breakpoint. PC row is highlighted green.</div>
+  </section>
+</main>
+<script type="module" src="/dist/bundle.js"></script>
+</body>
+</html>

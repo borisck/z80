@@ -1,0 +1,21 @@
+{
+  "name": "z80-step",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Z80 emulator + assembler with a step-by-step debugging UI",
+  "scripts": {
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "dev": "node scripts/build.mjs --watch & node scripts/serve.mjs",
+    "serve": "node scripts/serve.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
