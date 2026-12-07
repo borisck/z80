@@ -25,8 +25,8 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | Opcode handlers (`src/cpu/opcodes.ts`, `cb.ts`, `ed.ts`, `idx.ts`) | ✅ done (M1 + post-M1/M2 fixes) |
 | Entry point / UI wiring (`src/main.ts`) | ❌ missing — build expects it |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
-| Disassembler (`src/disasm.ts`) | ❌ missing |
-| Tests (`test/`) | ✅ 327 passing (CPU, assembler, opcode table); disasm suite lands in M3 |
+| Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1); labels (M3.2) + range API (M3.3) pending |
+| Tests (`test/`) | ✅ 549 passing (CPU, assembler, opcode table, disasm M3.1); round-trip corpus lands in M5 |
 
 ## Architecture
 
@@ -147,7 +147,7 @@ and each substep is verifiable on its own before the next starts:
 3. **Fix** — triage each failure (disasm bug vs. wrong expectation, checked
    against hardware/table); fix src or tests; re-run until green.
 
-- [ ] **M3.1 — single-instruction disassembly (decode + render).**
+- [x] **M3.1 — single-instruction disassembly (decode + render).**
       `disasmOne(read, addr)` → `{ text, len }`; the structured decode
       (`{ entry, operandBytes, len }`) stays internal since its only consumer
       is the renderer. MAIN lookup via `mainEntry()`; CB/ED paths via
@@ -163,6 +163,16 @@ and each substep is verifiable on its own before the next starts:
       *Phase-2 focus:* golden single-instruction text from the table (incl.
       the irregular entries), rel8-base cases, DD CB displacement-before-op
       ordering, undefined / lone-prefix rendering.
+      *Phase-2 result:* `test/disasm.test.ts` — 222 tests covering golden
+      text + len for main/CB/ED (incl. the irregular entries and the ED 72/7a
+      extensions), DD/FD forms (INDEXED_16BIT, (IX+d)/(IY+d) signed disp,
+      delegated ops, DD 76 = NOP), DD CB disp-before-op, rel8 targets (incl.
+      16-bit wrap and the prefixed-instruction base), undefined/lone-prefix
+      raw rendering, and an assemble→disasm walk against the golden-tested
+      assembler. First run: 14 failures — all wrong expectations (reg-field/
+      cc/pair-code slips, two arithmetic slips, disasm output format used as
+      assembler input); fixed against the table, no src changes, so phase 3
+      was a no-op.
 - [ ] **M3.2 — label resolution.** Accept the optional `labels` map returned
       by `assemble()` (labels + EQU symbols); build an address→name reverse
       lookup and resolve every `addr:true` operand (JP/CALL nn, JR/DJNZ
@@ -236,6 +246,7 @@ and each substep is verifiable on its own before the next starts:
 M1 and M2 are done: CPU core + handlers (with post-M1/M2 encoding fixes),
 tokenizer, two-pass assembler, and the shared opcode table all typecheck; the
 table passed an ad-hoc consistency sweep against `encodeInstr`, `MNEMONICS`
-and the CPU flag behaviour. Next: **M3** — `src/disasm.ts`, split into three
-substeps (single-instruction disassembly, label resolution, range API), each
-run through the implement → test → fix phases. M4–M6 follow in order.
+and the CPU flag behaviour. M3.1 (single-instruction disassembly) is done —
+implement → test → fix phases complete, 222 tests green with no src changes
+in the fix phase. Next: **M3.2** — label resolution, then M3.3 (range API).
+M4–M6 follow in order.

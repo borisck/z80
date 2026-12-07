@@ -138,7 +138,7 @@ function buildMain(): (OpcodeEntry | null)[] {
     const b = p * 0x10;
     put(0x01 + b, 'LD', 3, 0, [PAIR(4), ADDR16()]);
     put(0x03 + b, 'INC', 1, 0, [PAIR(4)]);
-    put(0x09 + b, 'ADD', 1, F_ADDHL, [PAIR(4)]);
+    put(0x09 + b, 'ADD', 1, F_ADDHL, [FIX('HL'), PAIR(4)]);
     put(0x0b + b, 'DEC', 1, 0, [PAIR(4)]);
   }
   // 0x04-0x3D scattered: INC r / LD r,n / DEC r (rrr field = bits 3-5).
