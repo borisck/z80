@@ -28,6 +28,11 @@
   button.primary { background: #1d3a5c; border-color: #2f5d8f; }
   button:disabled { opacity: .45; cursor: default; }
   #status { margin-left: auto; color: var(--dim); font-family: ui-monospace, monospace; font-size: 12px; }
+  header select {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font: inherit; max-width: 220px;
+  }
+  header select:hover { border-color: var(--accent); }
   main {
     display: grid; gap: 12px; padding: 12px;
     grid-template-columns: minmax(320px, 1fr) 340px minmax(360px, 1.2fr);
@@ -56,6 +61,20 @@
   }
   #asm-out .err { color: var(--bad); }
   #asm-out .ok { color: var(--good); }
+
+  #console-box {
+    border-top: 1px solid var(--line); display: flex; flex-direction: column;
+    max-height: 150px; min-height: 64px;
+  }
+  #console-box .head {
+    padding: 4px 12px; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;
+    color: var(--dim);
+  }
+  #console {
+    flex: 1; overflow: auto; padding: 0 12px 8px; min-height: 0;
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    white-space: pre-wrap; color: var(--fg);
+  }
 
   #cpu-pane .body { padding: 10px 12px; overflow: auto; }
   table#registers { border-collapse: collapse; width: 100%; font-family: ui-monospace, monospace; }
@@ -96,6 +115,7 @@
   <button id="btn-reset">Reset</button>
   <button id="btn-step">Step</button>
   <button id="btn-run">Run</button>
+  <select id="examples" aria-label="Load a built-in example" title="Load a built-in example"></select>
   <span id="status"></span>
 </header>
 <main>
@@ -103,6 +123,10 @@
     <h2>Assembly Source</h2>
     <textarea id="source" spellcheck="false"></textarea>
     <div id="asm-out"></div>
+    <div id="console-box">
+      <div class="head">Console — OUT to port 0001h prints here</div>
+      <div id="console"></div>
+    </div>
   </section>
   <section id="cpu-pane">
     <h2>CPU State</h2>
@@ -115,7 +139,7 @@
   <section id="mem-pane">
     <h2>Memory &amp; Disassembly</h2>
     <div class="body" id="mem-view"></div>
-    <div class="hint">Click a row to toggle a breakpoint. PC row is highlighted green.</div>
+    <div class="hint">Click a row to toggle a breakpoint · F5 = run · F11 = step · the window follows PC</div>
   </section>
 </main>
 <script type="module" src="/dist/bundle.js"></script>

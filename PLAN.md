@@ -26,7 +26,8 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | Entry point / UI wiring (`src/main.ts`) | ✅ done — M4 substeps A+B (load/render pipeline + interactive layer) |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
 | Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1), label resolution (M3.2), `disasmRange()` (M3.3), all tested |
-| Tests (`test/`) | ✅ 1831 passing (CPU, assembler, opcode table, disasm M3.1–M3.3 + M5 exhaustive round-trip corpus) |
+| M6 polish (shortcuts F5/F11, memory follows PC, localStorage source, example library + dropdown, console port → Console pane) | ✅ done (`src/main.ts`, `src/examples.ts`, `index.html`) |
+| Tests (`test/`) | ✅ 1838 passing (CPU, assembler, opcode table, disasm M3.1–M3.3 + M5 exhaustive round-trip corpus + M6 example library) |
 
 ## Architecture
 
@@ -34,8 +35,10 @@ step-through debugging UI. No backend: everything runs client-side; the only
 index.html ── loads /dist/bundle.js (esbuild, ESM)
                   │
 src/main.ts ──────┼── wires DOM (#source, #asm-out, #registers, #flags,
-                  │        #misc, #mem-view, #btn-*, #status) to the engine
+                  │        #misc, #mem-view, #btn-*, #examples, #console,
+                  │        #status) to the engine
                   │
+src/examples.ts ─────── built-in example library + CONSOLE_PORT convention (M6)
 src/asm/assembler.ts ── parses assembly text → { bytes, listing, errors }
 src/asm/labels.ts      ── symbol table shared between assemble & disasm
 src/disasm.ts ────────── bytes → mnemonic text (uses same tables as assembler
@@ -45,7 +48,7 @@ src/cpu/opcodes.ts ──── execMain(cpu, op): main 256-opcode switch
 src/cpu/cb.ts ───────── execCb(cpu): shifts/rotates/bit ops
 src/cpu/ed.ts ──────── execEd(cpu): block/in/ld instructions
 src/cpu/idx.ts ─────── execIndexed(cpu, 0xdd|0xfd): IX/IY re-execution
-test/*.test.ts ─────── vitest suites (CPU, assembler, disassembler)
+test/*.test.ts ─────── vitest suites (CPU, assembler, disassembler, examples)
 ```
 
 Design rules:
@@ -322,11 +325,44 @@ changes were needed — `step()`'s T-cost and `halted` covered everything.
       no src changes.
 
 ### M6 — Polish
-- [ ] Run-to-breakpoint with step-count cap; keyboard shortcuts (F5 run,
-      F11 step or similar); scroll memory to follow PC.
-- [ ] Persist source in `localStorage`; small built-in example library.
-- [ ] Optional: simple I/O port mapping (console output via `portOut`) so test
-      programs can "print".
+- [x] Run-to-breakpoint with step-count cap (already covered by M4's `runToStop()` —
+      breakpoint / halt / 100,000-step cap; kept synchronous, since even the full 100k
+      steps with `.executed` tagging finish well inside a frame budget, so chunking was
+      deemed unnecessary); keyboard shortcuts **F5 = run, F11 = step** (preventDefault
+      suppresses the browser's reload/fullscreen; IME composition and modifier combos
+      like Ctrl+F5 are left alone); memory window **follows PC** — it re-centres on the
+      PC whenever it moves to a new 16-byte row, and keeps the user's scroll when the PC
+      sits still and they have scrolled away (live when the viewport is short enough for
+      the pane to overflow; at normal sizes the 16-row window never scrolls and the
+      re-centring *is* the follow).
+- [x] Persist source in `localStorage` (debounced 250 ms while editing, best-effort —
+      storage failures are ignored so private mode still works) and restore it on boot.
+      Small built-in example library in `src/examples.ts` — 5 programs (Sum 1..10
+      starter, Console hello, BCD with DAA, Block copy LDIR, Subroutine CALL/RET) —
+      offered via a header dropdown; the dropdown preselects the entry when the current
+      source matches an example, and the starter now lives only in the library.
+- [x] I/O port mapping: port `0x0001` (`CONSOLE_PORT`) is mapped to a new **Console
+      pane** under the source editor — every `OUT` to it appends one character (buffer
+      capped at 8192 chars, auto-scrolled, cleared on each program load) and reads from
+      it return 0 (no keyboard); every other port keeps the core defaults. The overrides
+      live on the CPU instance, so `cpu.reset()` never drops them. Note the core's
+      `OUT (n),A` / `IN A,(n)` take the port as `(B << 8) | n`, so programs keep B = 0;
+      the Console-hello example demonstrates the convention (the tokenizer has no string
+      literals, so its message is hex `DB` values).
+- [x] Tests + smoke: `test/examples.test.ts` — 7 new tests (1838 total): every example
+      assembles cleanly, and each runs through the real engine to its halt with the
+      result its header comment promises (HL = 55; the expected string OUTed to
+      CONSOLE_PORT and nothing else; A = 0x75 after DAA; LDIR copies src→dst and zeroes
+      BC; HL = 300 after three CALLs). Headless browser smoke pass (script kept outside
+      the repo, M4 convention): 23 checks — boot/prefill, dropdown contents +
+      preselection, console output via Run, F5/F11 (including no-reload markers and F5
+      while the textarea has focus), PC-row centring, scroll-keep on breakpoint toggle
+      in a short viewport, breakpoint clicks, localStorage persistence across reload,
+      and example reselection. First run: 3 failures, all wrong test expectations (the
+      PC row is the 8th row 1-based = index 0-based; the 16-row window does not overflow
+      at 720p, so the scroll check needed a short viewport; Playwright's click
+      auto-scrolls before dispatching, interfering with the scroll-keep check) — fixed
+      in the smoke script, no src changes. Typecheck + build green throughout.
 
 ## Conventions
 
@@ -360,4 +396,12 @@ throughout and no engine changes were needed. M5's exhaustive disasm
 round-trip corpus is done — 1194 new tests (1831 total) generated from the
 shared opcode table; the 12 first-run failures were one wrong expectation
 (parenthesised immediates dropped for prefixed DD/FD forms) fixed in the test,
-no src changes. Next: **M6 polish**.
+no src changes. M6 polish is done — keyboard shortcuts (F5 = run, F11 = step),
+memory window follows PC (re-centres on a new row, keeps the user's scroll when
+the PC sits still), source persists in localStorage, a 5-program example library
+(`src/examples.ts`) feeds a header dropdown, and I/O port 0x0001 is mapped to a
+Console pane so programs can "print"; 7 new example tests (1838 total) run every
+example to its halt, and a 23-check headless browser smoke pass verified the
+interactive layer (first run: 3 failures, all wrong smoke expectations, fixed in
+the script with no src changes). Typecheck + build stayed green throughout. All
+milestones M1–M6 are complete — no open work items remain in this plan.

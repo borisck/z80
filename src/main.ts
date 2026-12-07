@@ -1,9 +1,10 @@
-// UI wiring — PLAN.md M4 (substeps A + B): load/render pipeline + interactive layer.
+// UI wiring — PLAN.md M4 (substeps A + B) + M6 polish.
 //
-// Boots the debugger: prefills #source with a starter program, assembles it,
-// loads the image at its origin, parks PC there, and renders the full state —
-// registers (incl. the alternate set), flag chips, misc (I/R/IM/SP/PC/halted/
-// T), the memory + disassembly window around PC, assembler output and status.
+// Boots the debugger: restores the last source from localStorage (or the first
+// built-in example), assembles it, loads the image at its origin, parks PC
+// there, and renders the full state — registers (incl. the alternate set),
+// flag chips, misc (I/R/IM/SP/PC/halted/T), the memory + disassembly window
+// around PC, assembler output, console and status.
 //
 // Interactive layer (substep B): Assemble/Reset reload the program, Step runs
 // one instruction, Run runs until a breakpoint, halt, or the step-limit safety
@@ -12,6 +13,13 @@
 // the previous render gets the td.pair warning (the classic "meant the whole
 // pair" slip, e.g. `inc c` vs `inc bc`; AF is exempt — its low byte is F, and
 // flag-only changes are the norm, not a warning signal).
+//
+// M6 polish: keyboard shortcuts (F5 = run, F11 = step); the memory window
+// follows PC (re-centres when the PC moves to a new row, keeps the user's
+// scroll while the PC sits still); the source persists in localStorage; a
+// dropdown loads programs from the built-in example library (src/examples.ts);
+// and I/O port CONSOLE_PORT is mapped to the Console pane, so example programs
+// can "print" via OUT.
 //
 // Design rules (PLAN): the UI stays dumb — no state lives in the DOM; every
 // pane renders from CPU state + the last assemble result through renderAll().
@@ -28,6 +36,7 @@ import { assemble, DEFAULT_ORIGIN } from './asm/assembler';
 import type { AssembleResult } from './asm/assembler';
 import { disasmOne, disasmRange } from './disasm';
 import type { RangeEntry } from './disasm';
+import { EXAMPLES, CONSOLE_PORT } from './examples';
 
 // ---- DOM ----------------------------------------------------------------------
 
@@ -48,6 +57,8 @@ const btnAssembleEl = req<HTMLButtonElement>('#btn-assemble');
 const btnResetEl = req<HTMLButtonElement>('#btn-reset');
 const btnStepEl = req<HTMLButtonElement>('#btn-step');
 const btnRunEl = req<HTMLButtonElement>('#btn-run');
+const examplesEl = req<HTMLSelectElement>('#examples');
+const consoleEl = req<HTMLElement>('#console');
 
 // ---- session state (no state lives in the DOM — PLAN design rule) ------------
 
@@ -70,6 +81,40 @@ let tStates = 0;
 /** Pair values at the previous render — the td.pair warning diffs against
  *  these. null until the first render after a load, so loading never warns. */
 let prevPairs: number[] | null = null;
+
+// ---- console pane (M6) ---------------------------------------------------------
+
+/** Console output buffer: bytes OUTed to CONSOLE_PORT accumulate here and are
+ *  rendered as text. Capped so a chatty program can't grow it without bound
+ *  (the oldest characters fall off the front). */
+let consoleText = '';
+const CONSOLE_MAX_CHARS = 8192;
+
+/** Append one character to the console and keep the pane scrolled to it. */
+function consolePrint(ch: string): void {
+  consoleText += ch;
+  if (consoleText.length > CONSOLE_MAX_CHARS) {
+    consoleText = consoleText.slice(-CONSOLE_MAX_CHARS);
+  }
+  consoleEl.textContent = consoleText;
+  consoleEl.scrollTop = consoleEl.scrollHeight;
+}
+
+/** Empty the console (called on every program load). */
+function clearConsole(): void {
+  consoleText = '';
+  consoleEl.textContent = '';
+}
+
+// I/O port mapping (M6): the core's default bus discards OUTs and returns
+// 0xff on INs; here CONSOLE_PORT becomes the Console pane — writes append a
+// character, reads return 0 (no keyboard). Every other port keeps the core
+// defaults, so stray OUTs are still ignored. The overrides live on the
+// instance, so cpu.reset() never drops them.
+cpu.portOut = (addr, v) => {
+  if ((addr & 0xffff) === CONSOLE_PORT) consolePrint(String.fromCharCode(v & 0xff));
+};
+cpu.portIn = (addr) => ((addr & 0xffff) === CONSOLE_PORT ? 0x00 : 0xff);
 
 // ---- formatting helpers ---------------------------------------------------------
 
@@ -134,9 +179,19 @@ function renderMisc(): void {
 const MEM_ROWS = 16;
 const MEM_COLS = 16;
 
+/** The 16-byte row the last render centred on. The window re-centres whenever
+ *  the PC moves to a new row — that is how it "follows PC" (M6). When the PC
+ *  stayed put and the user has scrolled away (say, to inspect other memory),
+ *  their scroll position is kept instead of being reset under them. */
+let lastCenterRow: number | null = null;
+
 function renderMemory(): void {
   const pcRow = cpu.pc & 0xfff0;
   const start = (pcRow - (MEM_ROWS / 2 - 1) * MEM_COLS) & 0xffff;
+  // Snapshot the scroll before innerHTML is replaced (which resets it): keep
+  // it only when the PC didn't move to a new row and the user scrolled away.
+  const savedTop = memViewEl.scrollTop;
+  const keepScroll = lastCenterRow === pcRow && savedTop !== 0;
 
   // Instruction map: one linear sweep of the loaded program through the M3.3
   // range API — addr → the instruction that STARTS there. Rows outside the
@@ -179,6 +234,8 @@ function renderMemory(): void {
     );
   }
   memViewEl.innerHTML = rows.join('');
+  memViewEl.scrollTop = keepScroll ? savedTop : 0; // 0 = the PC-centred window
+  lastCenterRow = pcRow;
 }
 
 function renderAll(): void {
@@ -190,20 +247,9 @@ function renderAll(): void {
 
 // ---- load pipeline ----------------------------------------------------------------
 
-const STARTER = `\
-; Z80 starter — sums 1..10 into HL, then halts.
-; Expected: HL = 0037h (55) when the halt is reached.
-; Assemble / Reset / Step / Run are wired; the program loads on start.
-        org 0x8000
-start:  ld   hl, 0
-        ld   bc, 10
-loop:   add  hl, bc
-        dec  bc
-        ld   a, b
-        or   c
-        jr   nz, loop
-        halt
-`;
+// The starter program lives in the example library (src/examples.ts, M6); the
+// dropdown and the boot path below share it, so there is exactly one copy.
+const STARTER = EXAMPLES[0]!.code;
 
 function renderAsmOut(result: AssembleResult): void {
   if (result.errors.length === 0) {
@@ -239,6 +285,8 @@ function loadProgram(): void {
   executed.clear();
   tStates = 0;
   prevPairs = null;
+  clearConsole();      // console output belongs to the program that made it
+  lastCenterRow = null; // force the memory window to re-centre on the new PC
   statusEl.textContent = `loaded ${progLen} bytes at ${hex4(origin)}`;
   renderAll();
 }
@@ -246,8 +294,9 @@ function loadProgram(): void {
 // ---- execution control (substep B) -----------------------------------------------
 
 /** Safety cap for Run: a runaway loop (`jr $`-style) can't hang the tab
- *  forever. Generous for a step-through debugger; M6 polish may make it
- *  configurable or chunked so long runs stay responsive. */
+ *  forever. Generous for a step-through debugger; kept synchronous — even the
+ *  full 100k steps (with .executed tagging) finish well inside a frame budget,
+ *  so chunking for responsiveness isn't needed. */
 const RUN_STEP_LIMIT = 100_000;
 
 /** Tag the bytes of the instruction at `addr` as executed. The length comes
@@ -317,7 +366,81 @@ memViewEl.addEventListener('click', (ev) => {
   renderMemory();
 });
 
+// ---- M6: source persistence, example library, keyboard shortcuts --------------
+
+const STORAGE_KEY = 'z80-step:source';
+
+/** Last-saved source, or null when nothing is stored (or storage is
+ *  unavailable — private mode, denied quota, …). */
+function readSavedSource(): string | null {
+  try {
+    return localStorage.getItem(STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function saveSource(): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, sourceEl.value);
+  } catch {
+    // storage unavailable — persistence is best-effort, editing still works
+  }
+}
+
+// Persist the source while it is edited (debounced so typing doesn't hammer
+// localStorage); the boot path below restores it on the next visit.
+let saveTimer: number | undefined;
+sourceEl.addEventListener('input', () => {
+  window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(saveSource, 250);
+});
+
+// Example library dropdown: placeholder + one option per built-in example.
+// Picking one replaces the source, persists it, and loads it immediately.
+function initExamples(): void {
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = 'Examples…';
+  examplesEl.appendChild(placeholder);
+  for (const ex of EXAMPLES) {
+    const opt = document.createElement('option');
+    opt.value = ex.name;
+    opt.textContent = ex.name;
+    examplesEl.appendChild(opt);
+  }
+}
+
+examplesEl.addEventListener('change', () => {
+  const ex = EXAMPLES.find((e) => e.name === examplesEl.value);
+  if (!ex) return;
+  sourceEl.value = ex.code;
+  saveSource();
+  loadProgram();
+});
+
+// Keyboard shortcuts (M6): F5 = run/continue, F11 = step — the debugger
+// conventions. preventDefault suppresses the browser's own reload/fullscreen;
+// neither key types into #source, so editing is unaffected. IME composition
+// and modifier combos (Ctrl+F5 hard-reload & friends) are left alone.
+window.addEventListener('keydown', (ev) => {
+  if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.key === 'F5') {
+    ev.preventDefault();
+    runToStop();
+  } else if (ev.key === 'F11') {
+    ev.preventDefault();
+    stepOnce();
+    renderAll();
+  }
+});
+
 // ---- boot (module scripts are deferred, so the DOM is ready here) ----------------
 
-sourceEl.value = STARTER;
+initExamples();
+const saved = readSavedSource();
+sourceEl.value = saved ?? STARTER;
+// Preselect the dropdown entry when the current source matches an example.
+const matching = EXAMPLES.find((e) => e.code === sourceEl.value);
+examplesEl.value = matching?.name ?? '';
 loadProgram();
