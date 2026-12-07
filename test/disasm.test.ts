@@ -13,6 +13,10 @@
 import { describe, it, expect } from 'vitest';
 import { disasmOne, disasmRange, type Read8 } from '../src/disasm';
 import { assemble } from '../src/asm/assembler';
+import {
+  mainEntry, cbEntry, edEntry, INDEXED_16BIT, indexedHasDisp,
+  type Operand,
+} from '../src/asm/opcode-table';
 
 /** Programs are decoded here, away from the zero page (same as helpers.ORG). */
 const ORG = 0x8000;
@@ -1108,5 +1112,544 @@ describe('disasmRange — round-trip: assemble → disasm → re-assemble', () =
         0x04, 0xfe, 0xdd, 0xcb, 0x46, 0x06, 0x00,
       ],
     );
+  });
+});
+
+// ============================================================================
+// M5 — exhaustive assemble→disassemble round-trip corpus (PLAN M5, last item).
+//
+// The M3.3 roundTrip() above was the sanity pass; this corpus is exhaustive:
+// every defined opcode of all three tables — plus the composed DD/FD and
+// DD CB forms — is decoded from a byte stream built from the shared opcode
+// table's field layout, and wherever the rendering is re-encodable the
+// normalized text is re-assembled to identical bytes. On top of the
+// per-opcode streams, one broad combined program round-trips as a whole
+// (tiling + adjacency), and one program mixing the non-re-encodable forms
+// checks tiling/resynchronisation only.
+//
+// Expectations are written from the spec, never snapshotted from the
+// implementation:
+//   - byte streams: built here from the shared table (the same table the CPU
+//     and the golden-tested assembler are pinned against);
+//   - expected text: composed here from the format rules in src/disasm.ts's
+//     module header (uppercase mnemonics, comma-joined operands, lowercase
+//     two/four-digit hex + 'h', signed (IX±d) displacements, parenthesised
+//     (nn)/port operands, rel8 rendered as its target address, raw hex bytes
+//     for undefined opcodes);
+//   - len: the table's len semantics plus the DD/FD composition rules
+//     (INDEXED_16BIT / indexedHasDisp / DD CB displacement-before-op).
+//
+// Documented exclusions from byte-identical re-encoding (PLAN M3.3):
+//   - delegated DD/FD ops render unprefixed, so the prefix is not recoverable:
+//     text/len are asserted and the re-encoding is asserted to produce the
+//     unprefixed bytes (rel8 displacements recomputed for the shorter form);
+//   - DD/FD 76 renders NOP (the model's timing-only NOP); `nop` re-encodes to
+//     0x00, not DD 76;
+//   - undefined ED slots and DD/FD + prefix-byte pairs render as raw bytes —
+//     text/len (and tiling) only;
+//   - ED 70 (the flag-only IN (C)): the assembler has no syntax for it;
+//   - ED 63/6b (LD (nn),HL / LD HL,(nn)): the assembler emits the canonical
+//     shorter main-table 0x22/0x2a — the re-encoding is asserted to be those.
+// ============================================================================
+
+/** Operand values chosen to exercise the render rules (low/high bytes differ). */
+const IMMB = 0xa5;
+const IMMW = 0x1234;
+
+const REG8_NAMES = ['B', 'C', 'D', 'E', 'H', 'L', '(HL)', 'A'];
+const PAIR_NAMES = ['BC', 'DE', 'HL', 'SP'];
+
+/** Main-table opcodes whose immediate renders parenthesised (module header). */
+const MAIN_PARENS8 = new Set([0xd3, 0xdb]);
+const MAIN_PARENS16 = new Set([0x22, 0x2a, 0x32, 0x3a]);
+const ED_PARENS16 = new Set([0x43, 0x4b, 0x53, 0x5b, 0x63, 0x6b, 0x73, 0x7b]);
+
+/** Normalize a rendering for the assembler: 05h/8000h → 0x05/0x8000. */
+function norm(text: string): string {
+  return text.replace(/([0-9a-f]+)h\b/g, (_m, d: string) => `0x${d}`);
+}
+
+/** Field extraction, per the table's Operand.bit/bits semantics. */
+function fld(op: number, o: Operand): number {
+  return (op >> (o.bit ?? 0)) & ((1 << (o.bits ?? 3)) - 1);
+}
+
+/** Signed displacement rendering: +05h / -03h / +00h (module header). */
+function dispText(d: number): string {
+  const s = d & 0x80 ? d - 0x100 : d;
+  return s < 0 ? `-${hx(-s)}h` : `+${hx(s)}h`;
+}
+
+/**
+ * One corpus case: a byte stream, its spec-derived text and len, and the
+ * bytes the normalized text must re-assemble to (default: `bytes` itself —
+ * the delegated-DD/FD and canonical-form cases override it).
+ */
+interface CorpusCase {
+  bytes: number[];
+  text: string;
+  len: number;
+  reencoded?: number[];
+}
+
+/** Assemble one line at ORG (no errors allowed); returns its bytes. */
+function asm1(text: string): number[] {
+  const r = assemble(text, { origin: ORG });
+  expect(r.errors).toEqual([]);
+  return r.bytes;
+}
+
+/** Assert the full round trip: decode → text/len → normalize → re-assemble. */
+function rt(c: CorpusCase): void {
+  const d = one(c.bytes);
+  expect(d.text).toBe(c.text);
+  expect(d.len).toBe(c.len);
+  expect(asm1(norm(d.text))).toEqual(c.reencoded ?? c.bytes);
+}
+
+/**
+ * Corpus case for a MAIN-table entry. Without `ctx` this is the plain
+ * rendering at ORG. With `ctx` (a DD/FD prefix) the stream carries the
+ * prefix: INDEXED_16BIT ops render the HL slot as IX/IY, indexedHasDisp ops
+ * gain a (IX±d) slot (displacement written after the op byte), and everything
+ * else delegates to the plain rendering (the caller knows the prefix is lost).
+ * Immediates use the IMMB/IMMW constants; rel8 uses d = 0, so the rendered
+ * target is just addr + len.
+ */
+function mainCase(op: number, ctx?: { prefix: 0xdd | 0xfd; ix: string; disp?: number }): CorpusCase {
+  const e = mainEntry(op)!;
+  const indexed16 = ctx !== undefined && INDEXED_16BIT.includes(op);
+  const hasDisp = ctx !== undefined && !indexed16 && indexedHasDisp(op);
+  const bytes: number[] = [];
+  if (ctx) bytes.push(ctx.prefix);
+  bytes.push(op);
+  if (hasDisp) bytes.push(ctx.disp ?? 0);
+  const parts: string[] = [];
+  for (const o of e.ops) {
+    switch (o.kind) {
+      case 'reg8': {
+        const code = fld(op, o);
+        if (code === 6) {
+          parts.push(hasDisp ? `(${ctx!.ix}${dispText(ctx!.disp ?? 0)})` : '(HL)');
+        } else {
+          parts.push(REG8_NAMES[code]!);
+        }
+        break;
+      }
+      case 'pair': {
+        const code = fld(op, o);
+        parts.push(indexed16 && code === 2 ? ctx!.ix : PAIR_NAMES[code]!);
+        break;
+      }
+      case 'cc':
+        parts.push(o.names![fld(op, o)]!);
+        break;
+      case 'imm8': {
+        bytes.push(IMMB);
+        // The parens are a property of the rendering, not of the prefix:
+        // indexed and delegated prefixed forms render through the same
+        // main-table rules (LD (nn),IX, OUT (n),A, ...).
+        parts.push(MAIN_PARENS8.has(op) ? `(${hx(IMMB)}h)` : `${hx(IMMB)}h`);
+        break;
+      }
+      case 'imm16': {
+        bytes.push(IMMW & 0xff, (IMMW >> 8) & 0xff);
+        const t = `${hx((IMMW >> 8) & 0xff)}${hx(IMMW & 0xff)}h`;
+        parts.push(MAIN_PARENS16.has(op) ? `(${t})` : t);
+        break;
+      }
+      case 'rel8': {
+        // d = 0; the target is addr + len (a prefixed rel8 op always delegates,
+        // so its len is e.len + 1).
+        bytes.push(0);
+        const target = (ORG + e.len + (ctx ? 1 : 0)) & 0xffff;
+        parts.push(`${hx((target >> 8) & 0xff)}${hx(target & 0xff)}h`);
+        break;
+      }
+      case 'fixed':
+        parts.push(indexed16 && o.text === 'HL' ? ctx!.ix : o.text!);
+        break;
+      case 'bit':
+        throw new Error('bit operands only occur in the CB table');
+    }
+  }
+  return {
+    bytes,
+    text: e.mn + (parts.length > 0 ? ' ' + parts.join(',') : ''),
+    len: e.len + (ctx ? 1 : 0) + (hasDisp ? 1 : 0),
+  };
+}
+
+/**
+ * Bytes the assembler produces when re-encoding a delegated DD/FD rendering:
+ * the unprefixed encoding, with rel8 displacements recomputed from the
+ * rendered target address. The unprefixed instruction is one byte shorter
+ * than its DD/FD form, so for the d = 0 rendering the displacement becomes
+ * d' = (ORG + e.len + 1) - (ORG + 2) = e.len - 1.
+ */
+function delegatedReencoded(op: number): number[] {
+  const e = mainEntry(op)!;
+  const bytes = [op];
+  for (const o of e.ops) {
+    if (o.kind === 'imm8') bytes.push(IMMB);
+    else if (o.kind === 'imm16') bytes.push(IMMW & 0xff, (IMMW >> 8) & 0xff);
+    else if (o.kind === 'rel8') {
+      const target = (ORG + e.len + 1) & 0xffff;
+      bytes.push((target - (ORG + 2)) & 0xff);
+    }
+  }
+  return bytes;
+}
+
+/** Corpus case for a plain CB op (after the 0xCB prefix). */
+function cbCase(op: number): CorpusCase {
+  const e = cbEntry(op)!; // the CB table is fully defined
+  const reg = REG8_NAMES[op & 7]!;
+  const text = e.ops[0]!.kind === 'bit'
+    ? `${e.mn} ${(op >> 3) & 7},${reg}`
+    : `${e.mn} ${reg}`;
+  return { bytes: [0xcb, op], text, len: 2 };
+}
+
+/**
+ * Corpus case for a DD/FD CB d op: the displacement is fetched BEFORE the op
+ * byte, and the register field is ignored — every op renders the (IX±d) slot.
+ * The assembler always emits code 6 there, so ops with another register field
+ * re-encode to the code-6 byte (the grouped suite below asserts that).
+ */
+function ddCbCase(prefix: 0xdd | 0xfd, ix: string, disp: number, cbOp: number): CorpusCase {
+  const e = cbEntry(cbOp)!;
+  const slot = `(${ix}${dispText(disp)})`;
+  const text = e.ops[0]!.kind === 'bit'
+    ? `${e.mn} ${(cbOp >> 3) & 7},${slot}`
+    : `${e.mn} ${slot}`;
+  return { bytes: [prefix, 0xcb, disp, cbOp], text, len: 4 };
+}
+
+/**
+ * Corpus case for a defined ED op other than 0x70 (the flag-only IN (C) —
+ * no assembler syntax, handled separately).
+ */
+function edCase(op: number): CorpusCase {
+  const e = edEntry(op)!;
+  const bytes = [0xed, op];
+  const parts: string[] = [];
+  for (const o of e.ops) {
+    switch (o.kind) {
+      case 'reg8':
+        parts.push(REG8_NAMES[fld(op, o)]!);
+        break;
+      case 'pair':
+        parts.push(PAIR_NAMES[fld(op, o)]!);
+        break;
+      case 'imm16': {
+        bytes.push(IMMW & 0xff, (IMMW >> 8) & 0xff);
+        const t = `${hx((IMMW >> 8) & 0xff)}${hx(IMMW & 0xff)}h`;
+        parts.push(ED_PARENS16.has(op) ? `(${t})` : t);
+        break;
+      }
+      case 'fixed':
+        parts.push(o.text!);
+        break;
+      default:
+        throw new Error(`ED table has no '${o.kind}' operands`);
+    }
+  }
+  return {
+    bytes,
+    text: e.mn + (parts.length > 0 ? ' ' + parts.join(',') : ''),
+    len: e.len,
+  };
+}
+
+describe('M5 — exhaustive round-trip corpus', () => {
+  // -- main table: every defined opcode -----------------------------------------
+  describe('main table', () => {
+    for (let op = 0; op <= 0xff; op++) {
+      const e = mainEntry(op);
+      if (!e) continue; // the four prefix bytes: covered by the CB/ED/DD suites
+      it(`${hx(op)}h (${e.mn}): round-trips byte-identically`, () => {
+        rt(mainCase(op));
+      });
+    }
+  });
+
+  // -- CB table: fully defined, all 256 slots ------------------------------------
+  describe('CB table', () => {
+    for (let op = 0; op <= 0xff; op++) {
+      const e = cbEntry(op)!;
+      it(`cb ${hx(op)}h (${e.mn}): round-trips byte-identically`, () => {
+        rt(cbCase(op));
+      });
+    }
+  });
+
+  // -- ED table ------------------------------------------------------------------
+  describe('ED table', () => {
+    for (let op = 0; op <= 0xff; op++) {
+      const e = edEntry(op);
+      if (!e) continue; // undefined holes: the grouped raw-text suite below
+      if (op === 0x70) {
+        // The flag-only IN (C): the CPU executes it, the assembler has no
+        // syntax for it — by design excluded from re-assembly.
+        it('ed 70h (IN (C)): renders bare IN; no assembler syntax', () => {
+          const d = one([0xed, 0x70]);
+          expect(d.text).toBe('IN');
+          expect(d.len).toBe(2);
+          expect(assemble('in', { origin: ORG }).errors.length).toBeGreaterThan(0);
+        });
+        continue;
+      }
+      if (op === 0x63 || op === 0x6b) {
+        // Canonical-form normalization: the assembler emits the shorter
+        // main-table 0x22/0x2a for LD (nn),HL / LD HL,(nn) (the ED duplicates
+        // are kept in the table/CPU but not re-emitted).
+        const canonical = op === 0x63 ? 0x22 : 0x2a;
+        it(`ed ${hx(op)}h (${e.mn}): re-encodes to the canonical main ${hx(canonical)}h`, () => {
+          const c = edCase(op);
+          const d = one(c.bytes);
+          expect(d.text).toBe(c.text);
+          expect(d.len).toBe(c.len);
+          expect(asm1(norm(d.text))).toEqual([canonical, IMMW & 0xff, (IMMW >> 8) & 0xff]);
+        });
+        continue;
+      }
+      it(`ed ${hx(op)}h (${e.mn}): round-trips byte-identically`, () => {
+        rt(edCase(op));
+      });
+    }
+
+    it('every undefined ED slot renders raw (edh XXh), len 2', () => {
+      for (let op = 0; op <= 0xff; op++) {
+        if (edEntry(op)) continue;
+        const d = one([0xed, op]);
+        expect(d.text).toBe(`edh ${hx(op)}h`);
+        expect(d.len).toBe(2);
+      }
+    });
+  });
+
+  // -- DD/FD forms ----------------------------------------------------------------
+  describe('DD/FD forms', () => {
+    for (const prefix of [0xdd, 0xfd] as const) {
+      const ix = prefix === 0xdd ? 'IX' : 'IY';
+      const p = prefix === 0xdd ? 'dd' : 'fd';
+
+      // DD CB d op: field-6 ops round-trip byte-identically (the assembler
+      // always emits code 6); the rest render the same text and re-encode to
+      // code 6 (grouped below, one stream per prefix).
+      for (let cbOp = 0; cbOp <= 0xff; cbOp++) {
+        if ((cbOp & 7) !== 6) continue;
+        it(`${p} cb ${hx(cbOp)}h: field-6 op round-trips byte-identically`, () => {
+          rt(ddCbCase(prefix, ix, 0x05, cbOp));
+        });
+      }
+      it(`${p} cb: non-6 register fields render (IX±d) and re-encode to code 6`, () => {
+        for (let cbOp = 0; cbOp <= 0xff; cbOp++) {
+          if ((cbOp & 7) === 6) continue;
+          const c = ddCbCase(prefix, ix, 0xfb, cbOp);
+          const d = one(c.bytes);
+          expect(d.text).toBe(c.text);
+          expect(d.len).toBe(4);
+          expect(asm1(norm(d.text))).toEqual([prefix, 0xcb, 0xfb, (cbOp & 0xf8) | 6]);
+        }
+      });
+
+      // Every main op under the prefix, classified per the decode order.
+      for (let op = 0; op <= 0xff; op++) {
+        if (op === 0xcb) continue; // DD CB suite above
+        const e = mainEntry(op);
+
+        if (!e) {
+          // DD/FD + another prefix byte: the CPU consumes prefix + byte and
+          // stops — rendered raw (not re-encodable).
+          it(`${p} ${hx(op)}h: raw rendering after the prefix`, () => {
+            const d = one([prefix, op]);
+            expect(d.text).toBe(`${hx(prefix)}h ${hx(op)}h`);
+            expect(d.len).toBe(2);
+          });
+          continue;
+        }
+
+        if (op === 0x76) {
+          // DD/FD 76: the model's timing-only NOP — never HALT.
+          it(`${p} 76h: renders NOP (timing-only), not HALT`, () => {
+            const d = one([prefix, 0x76]);
+            expect(d.text).toBe('NOP');
+            expect(d.len).toBe(2);
+            // Documented loss: the assembler's `nop` is 0x00, not DD 76.
+            expect(asm1('nop')).toEqual([0x00]);
+          });
+          continue;
+        }
+
+        if (INDEXED_16BIT.includes(op)) {
+          it(`${p} ${hx(op)}h (${e.mn}): ${ix} register form round-trips`, () => {
+            rt(mainCase(op, { prefix, ix }));
+          });
+          continue;
+        }
+
+        if (indexedHasDisp(op)) {
+          // Alternate the displacement sign so both render paths are covered.
+          const disp = op % 2 === 0 ? 0x05 : 0xfb;
+          it(`${p} ${hx(op)}h (${e.mn}): (IX±d) form round-trips`, () => {
+            rt(mainCase(op, { prefix, ix, disp }));
+          });
+          continue;
+        }
+
+        // Delegated: rendered unprefixed (execIndexed's fallthrough) — the
+        // prefix byte is lost on re-assembly, by design.
+        it(`${p} ${hx(op)}h (${e.mn}): delegates to the unprefixed rendering`, () => {
+          const c = mainCase(op, { prefix, ix });
+          const d = one(c.bytes);
+          expect(d.text).toBe(c.text);
+          expect(d.len).toBe(e.len + 1);
+          expect(asm1(norm(d.text))).toEqual(delegatedReencoded(op));
+        });
+      }
+    }
+
+    // -- boundary displacements --------------------------------------------------
+    describe('boundary displacements', () => {
+      // rel8 extremes: the target renders as an address, so any in-range d
+      // re-encodes identically (the assembler recomputes d from the target).
+      const relCases: Array<[number[], string]> = [
+        [[0x18, 0x7f], 'JR 8081h'],   // d = +127
+        [[0x18, 0x80], 'JR 7f82h'],   // d = -128
+        [[0x10, 0x7f], 'DJNZ 8081h'],
+        [[0x10, 0x80], 'DJNZ 7f82h'],
+        [[0x20, 0x7f], 'JR NZ,8081h'],
+        [[0x38, 0x80], 'JR C,7f82h'],
+      ];
+      for (const [bytes, text] of relCases) {
+        it(`${text}: round-trips`, () => {
+          const d = one(bytes);
+          expect(d.text).toBe(text);
+          expect(asm1(norm(d.text))).toEqual(bytes);
+        });
+      }
+
+      // (IX+d)/(IY+d) extremes: +0 renders (IX+00h), +127 and -128 are the
+      // signed-byte boundaries; both prefixes and both operand shapes.
+      for (const op of [0x34, 0x36, 0x46, 0x7e, 0x86, 0xbe]) {
+        for (const disp of [0x00, 0x7f, 0x80]) {
+          for (const prefix of [0xdd, 0xfd] as const) {
+            const ix = prefix === 0xdd ? 'IX' : 'IY';
+            it(`${prefix === 0xdd ? 'dd' : 'fd'} ${hx(op)}h with d=${dispText(disp)}: round-trips`, () => {
+              rt(mainCase(op, { prefix, ix, disp }));
+            });
+          }
+        }
+      }
+
+      // DD CB with boundary displacements (field 6 → byte-identical).
+      for (const prefix of [0xdd, 0xfd] as const) {
+        for (const disp of [0x00, 0x7f, 0x80]) {
+          const ix = prefix === 0xdd ? 'IX' : 'IY';
+          it(`${prefix === 0xdd ? 'dd' : 'fd'} cb 06h with d=${dispText(disp)}: round-trips`, () => {
+            rt(ddCbCase(prefix, ix, disp, 0x06));
+          });
+        }
+      }
+    });
+  });
+
+  // -- broad combined program ------------------------------------------------------
+  describe('broad combined program', () => {
+    it('every byte-identical form tiles, agrees with disasmOne, and re-assembles', () => {
+      const cases: CorpusCase[] = [];
+      for (let op = 0; op <= 0xff; op++) {
+        if (mainEntry(op)) cases.push(mainCase(op));
+      }
+      for (let op = 0; op <= 0xff; op++) cases.push(cbCase(op));
+      for (let op = 0; op <= 0xff; op++) {
+        const e = edEntry(op);
+        // The documented exceptions stay out: 0x70 (no syntax), 0x63/0x6b
+        // (canonical main-table re-encoding).
+        if (!e || op === 0x70 || op === 0x63 || op === 0x6b) continue;
+        cases.push(edCase(op));
+      }
+      for (const prefix of [0xdd, 0xfd] as const) {
+        const ix = prefix === 0xdd ? 'IX' : 'IY';
+        for (let op = 0; op <= 0xff; op++) {
+          if (op === 0xcb || !mainEntry(op) || op === 0x76) continue;
+          if (INDEXED_16BIT.includes(op) || indexedHasDisp(op)) {
+            cases.push(mainCase(op, { prefix, ix, disp: op % 2 === 0 ? 0x05 : 0xfb }));
+          }
+        }
+        for (let cbOp = 0; cbOp <= 0xff; cbOp++) {
+          if ((cbOp & 7) === 6) cases.push(ddCbCase(prefix, ix, 0x05, cbOp));
+        }
+      }
+
+      const bytes = cases.flatMap((c) => c.bytes);
+      const read = programReader(bytes, ORG);
+      const entries = disasmRange(read, ORG, ORG + bytes.length);
+
+      // Tiling: the entries cover the program exactly, and each agrees with
+      // disasmOne() at its address.
+      let addr = ORG;
+      for (const e of entries) {
+        expect(e.addr).toBe(addr);
+        expect(disasmOne(read, e.addr)).toEqual({ text: e.text, len: e.len });
+        addr = (addr + e.len) & 0xffff;
+      }
+      expect(addr).toBe(ORG + bytes.length);
+      expect(entries.length).toBe(cases.length);
+
+      // Re-assemble the normalized text at the same origin: identical bytes.
+      const text = entries.map((e) => norm(e.text)).join('\n');
+      const r2 = assemble(text, { origin: ORG });
+      expect(r2.errors).toEqual([]);
+      expect(r2.bytes).toEqual(bytes);
+    });
+  });
+
+  // -- non-re-encodable forms: tiling and resync only ------------------------------
+  describe('non-re-encodable forms', () => {
+    it('raw bytes, DD/FD 76 and delegated ops keep the stream resynchronised', () => {
+      const bytes = [
+        0x21, 0x34, 0x12,          // ld hl,1234h
+        0xed, 0x71,                // undefined ED slot → raw
+        0x00,                      // nop
+        0xdd, 0xdd,                // DD + prefix byte → raw
+        0xdd, 0xed,                // DD + ED → raw
+        0xfd, 0xfd,                // FD + prefix byte → raw
+        0xdd, 0x76,                // DD 76 → NOP
+        0xdd, 0x01, 0x34, 0x12,    // delegated LD BC,1234h
+        0xcb, 0x00,                // rlc b
+        0xed, 0x74,                // undefined ED slot → raw
+        0x76,                      // halt
+        0xdd, 0xcb, 0x05, 0x06,    // rlc (ix+05h)
+      ];
+      const expected = [
+        { text: 'LD HL,1234h', len: 3 },
+        { text: 'edh 71h', len: 2 },
+        { text: 'NOP', len: 1 },
+        { text: 'ddh ddh', len: 2 },
+        { text: 'ddh edh', len: 2 },
+        { text: 'fdh fdh', len: 2 },
+        { text: 'NOP', len: 2 },
+        { text: 'LD BC,1234h', len: 4 },
+        { text: 'RLC B', len: 2 },
+        { text: 'edh 74h', len: 2 },
+        { text: 'HALT', len: 1 },
+        { text: 'RLC (IX+05h)', len: 4 },
+      ];
+      const read = programReader(bytes, ORG);
+      const entries = disasmRange(read, ORG, ORG + bytes.length);
+      let addr = ORG;
+      expect(entries.length).toBe(expected.length);
+      for (let i = 0; i < expected.length; i++) {
+        expect(entries[i]!.addr).toBe(addr);
+        expect(entries[i]!.text).toBe(expected[i]!.text);
+        expect(entries[i]!.len).toBe(expected[i]!.len);
+        expect(disasmOne(read, addr)).toEqual({ text: entries[i]!.text, len: entries[i]!.len });
+        addr = (addr + expected[i]!.len) & 0xffff;
+      }
+      expect(addr).toBe(ORG + bytes.length);
+    });
   });
 });

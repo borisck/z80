@@ -26,7 +26,7 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | Entry point / UI wiring (`src/main.ts`) | ✅ done — M4 substeps A+B (load/render pipeline + interactive layer) |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
 | Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1), label resolution (M3.2), `disasmRange()` (M3.3), all tested |
-| Tests (`test/`) | ✅ 637 passing (CPU, assembler, opcode table, disasm M3.1–M3.3); exhaustive round-trip corpus lands in M5 |
+| Tests (`test/`) | ✅ 1831 passing (CPU, assembler, opcode table, disasm M3.1–M3.3 + M5 exhaustive round-trip corpus) |
 
 ## Architecture
 
@@ -306,9 +306,20 @@ changes were needed — `step()`'s T-cost and `halted` covered everything.
       operand bytes, flag groups, vocabulary gaps) and a CPU cross-check:
       every MAIN/CB/ED entry (plus DD/FD and DD CB forms) executes with a PC
       delta equal to the table's `len`.
-- [ ] `test/disasm.test.ts` — exhaustive assemble→disassemble round-trip
+- [x] `test/disasm.test.ts` — exhaustive assemble→disassemble round-trip
       corpus, extending the per-substep tests landed during M3: assemble →
       disassemble → re-assemble → identical bytes over a broad program set.
+      Table-driven generators build byte streams from the shared opcode table
+      (IMM 0xa5/0x1234 so byte-order bugs surface); every defined MAIN/CB/ED
+      op plus DD/FD INDEXED_16BIT / (IX±d) / DD CB field-6 forms, rel8 and
+      displacement boundaries, one broad combined program (tiling + whole-program
+      re-assembly) and one raw/resync program. Documented exclusions asserted
+      instead of byte-identity: delegated DD/FD ops (prefix lost on re-encode),
+      DD/FD 76 (renders NOP), raw undefined renderings, ED 70 (no assembler
+      syntax), ED 63/6b (re-encode to the canonical main 0x22/0x2a). 1194 new
+      tests (1831 total); the 12 first-run failures were one wrong expectation
+      (parenthesised immediates dropped for prefixed forms) fixed in the test,
+      no src changes.
 
 ### M6 — Polish
 - [ ] Run-to-breakpoint with step-count cap; keyboard shortcuts (F5 run,
@@ -345,5 +356,8 @@ expectations fixed in the tests, no src changes. M4 (UI wiring) is done —
 substep A (load + render pipeline) and substep B (buttons, step/run,
 breakpoints, executed tagging, td.pair warning), verified by a 37-check
 headless browser smoke pass; typecheck + the 637-test suite stayed green
-throughout and no engine changes were needed. Next: **M5's remaining
-exhaustive disasm round-trip corpus**, then M6 polish.
+throughout and no engine changes were needed. M5's exhaustive disasm
+round-trip corpus is done — 1194 new tests (1831 total) generated from the
+shared opcode table; the 12 first-run failures were one wrong expectation
+(parenthesised immediates dropped for prefixed DD/FD forms) fixed in the test,
+no src changes. Next: **M6 polish**.
