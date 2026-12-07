@@ -77,10 +77,14 @@
   }
 
   #cpu-pane .body { padding: 10px 12px; overflow: auto; }
-  table#registers { border-collapse: collapse; width: 100%; font-family: ui-monospace, monospace; }
+  /* Byte-split register cells (M7): fixed layout keeps the two value cells
+     compact at the right (name column absorbs the rest), so .changed/.pair
+     land per byte instead of per pair. */
+  table#registers { border-collapse: collapse; width: 100%; table-layout: fixed; font-family: ui-monospace, monospace; }
   table#registers td { padding: 3px 8px; border-bottom: 1px solid var(--line); }
-  table#registers td.name { color: var(--dim); width: 46px; }
-  table#registers td.val { text-align: right; }
+  table#registers td.name { color: var(--dim); }
+  table#registers td.val { text-align: right; width: 36px; }
+  table#registers td.changed { color: var(--accent); }
   table#registers td.pair { color: var(--warn); }
   #flags { display: flex; gap: 6px; margin: 12px 0; flex-wrap: wrap; }
   .flag {
@@ -91,7 +95,18 @@
   .flag.set .bit { color: var(--good); }
   .flag.clear .bit { color: var(--dim); }
   .flag .lab { font-size: 10px; color: var(--dim); }
-  #misc { color: var(--dim); font: 12px ui-monospace, monospace; }
+  /* Misc footer (M9): SP/PC/T/halted as labelled value pairs — the CPU pane
+     has the room; the PC value carries the memory pane's --good green. */
+  #misc {
+    display: grid; grid-template-columns: max-content max-content;
+    column-gap: 20px; row-gap: 2px;
+    font-family: ui-monospace, monospace;
+  }
+  #misc .pair { display: flex; gap: 6px; align-items: baseline; }
+  #misc .lab { color: var(--dim); font-size: 11px; }
+  #misc .val { color: var(--fg); font-size: 13px; }
+  #misc .val.pc { color: var(--good); }
+  #misc .foot { grid-column: 1 / -1; margin-top: 6px; color: var(--dim); font-size: 11px; }
 
   #mem-pane .body { flex: 1; overflow: auto; font: 12.5px/1.55 ui-monospace, monospace; }
   .mrow { display: flex; white-space: pre; cursor: pointer; }

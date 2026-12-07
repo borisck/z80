@@ -9,10 +9,13 @@
 // Interactive layer (substep B): Assemble/Reset reload the program, Step runs
 // one instruction, Run runs until a breakpoint, halt, or the step-limit safety
 // cap; clicking a memory row toggles a breakpoint; executed instructions get
-// tagged .executed as they run; and a pair whose low byte moved alone since
-// the previous render gets the td.pair warning (the classic "meant the whole
-// pair" slip, e.g. `inc c` vs `inc bc`; AF is exempt — its low byte is F, and
-// flag-only changes are the norm, not a warning signal).
+// tagged .executed as they run; and register changes are highlighted per byte
+// (M7): registers render byte-split (two cells per pair), every byte cell
+// that moved since the previous render gets .changed (accent) — A included —
+// while a pair whose low byte moved alone still gets the td.pair warning
+// (warn colour on the low cell; the classic "meant the whole pair" slip, e.g.
+// `inc c` vs `inc bc`; AF/AF' are exempt from the warning — their low byte is
+// F, and flag-only changes are the norm, not a warning signal).
 //
 // M6 polish: keyboard shortcuts (F5 = run, F11 = step); the memory window
 // follows PC (re-centres when the PC moves to a new row, keeps the user's
@@ -37,6 +40,8 @@ import type { AssembleResult } from './asm/assembler';
 import { disasmOne, disasmRange } from './disasm';
 import type { RangeEntry } from './disasm';
 import { EXAMPLES, CONSOLE_PORT } from './examples';
+import { regRows, regBytes, regHighlights, renderRegistersHtml } from './ui/registers';
+import { renderMiscHtml } from './ui/misc';
 
 // ---- DOM ----------------------------------------------------------------------
 
@@ -78,9 +83,11 @@ const executed = new Set<number>();
 const breakpoints = new Set<number>();
 /** Accumulated T-states; step()/run accumulate them. */
 let tStates = 0;
-/** Pair values at the previous render — the td.pair warning diffs against
- *  these. null until the first render after a load, so loading never warns. */
-let prevPairs: number[] | null = null;
+/** The 16 register bytes at the previous render, in display order —
+ *  [A F B C D E H L, then A' F' B' C' D' E' H' L'] (F/F' masked & 0xf0 like
+ *  getReg()/af). The .changed/.pair highlights diff against these. null until
+ *  the first render after a load, so loading never highlights. */
+let prevRegs: number[] | null = null;
 
 // ---- console pane (M6) ---------------------------------------------------------
 
@@ -132,32 +139,12 @@ function escapeHtml(s: string): string {
 const FLAG_LABELS = ['S', 'Z', 'Y', 'H', 'X', 'V', 'N', 'C'] as const;
 
 function renderRegisters(): void {
-  const rows: ReadonlyArray<readonly [string, number]> = [
-    ['AF', cpu.af], ['BC', cpu.bc], ['DE', cpu.de], ['HL', cpu.hl],
-    ["AF'", cpu.af2], ["BC'", cpu.bc2], ["DE'", cpu.de2], ["HL'", cpu.hl2],
-  ];
-  // td.pair warning: the low byte moved since the previous render while the
-  // high byte didn't — a half-pair edit where the whole pair was likely meant
-  // (`inc c` vs `inc bc`). AF/AF' are exempt (their low byte is F; flag-only
-  // changes are the norm). The snapshot updates every render, so the warning
-  // covers exactly the changes since the last one.
-  const warned = new Set<number>();
-  const prev = prevPairs;
-  if (prev !== null) {
-    rows.forEach(([name, v], i) => {
-      const p = prev[i];
-      if (p === undefined || name === 'AF' || name === "AF'") return;
-      if ((v & 0xff) !== (p & 0xff) && ((v >> 8) & 0xff) === ((p >> 8) & 0xff)) {
-        warned.add(i);
-      }
-    });
-  }
-  registersEl.innerHTML = rows
-    .map(([name, v], i) =>
-      `<tr><td class="name">${name}</td>` +
-      `<td class="val${warned.has(i) ? ' pair' : ''}">${hex4(v)}</td></tr>`)
-    .join('');
-  prevPairs = rows.map(([, v]) => v);
+  // Byte-split rows + per-byte change highlight (M7) — the pure logic lives
+  // in src/ui/registers.ts (unit-tested in test/registers.test.ts); main.ts
+  // keeps the snapshot (prevRegs) and the DOM assignment.
+  const rows = regRows(cpu);
+  registersEl.innerHTML = renderRegistersHtml(rows, regHighlights(rows, prevRegs));
+  prevRegs = regBytes(rows);
 }
 
 function renderFlags(): void {
@@ -169,10 +156,9 @@ function renderFlags(): void {
 }
 
 function renderMisc(): void {
-  miscEl.textContent =
-    `I ${hex2(cpu.i)}  R ${hex2(cpu.r)}  IM ${cpu.im}  ` +
-    `SP ${hex4(cpu.sp)}  PC ${hex4(cpu.pc)}  ` +
-    `halted ${cpu.halted ? 'yes' : 'no'}  T ${tStates}`;
+  // Labelled value grid (M9) — the pure markup lives in src/ui/misc.ts
+  // (unit-tested in test/misc.test.ts); main.ts keeps the DOM assignment.
+  miscEl.innerHTML = renderMiscHtml(cpu, tStates);
 }
 
 /** Memory window: 16 rows × 16 bytes, centred so the PC row is row 8. */
@@ -284,7 +270,7 @@ function loadProgram(): void {
   cpu.pc = origin;
   executed.clear();
   tStates = 0;
-  prevPairs = null;
+  prevRegs = null;
   clearConsole();      // console output belongs to the program that made it
   lastCenterRow = null; // force the memory window to re-centre on the new PC
   statusEl.textContent = `loaded ${progLen} bytes at ${hex4(origin)}`;
