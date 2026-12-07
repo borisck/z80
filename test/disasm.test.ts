@@ -414,3 +414,363 @@ describe('disasm — round-trip against the golden-tested assembler', () => {
     expect(disasmOne(read, ORG + 2)).toEqual({ text: 'ddh ddh', len: 2 });
   });
 });
+
+// =============================================================================
+// M3.2 phase 2 — label resolution
+// =============================================================================
+//
+// Expectations are written from the spec, never by snapshotting the output:
+//   - which operands resolve: the opcode table's ADDR16()/REL() flags mark the
+//     addr:true operands (JP/CALL nn, JR/DJNZ targets, the (nn) memory-transfer
+//     forms, LD rr,nn — the table gives it the same ADDR16 flag JP uses);
+//     IMM8/FIX operands carry no flag, so ports, RST tokens and 8-bit
+//     immediates never resolve;
+//   - how they render: the label name replaces the hex16 value when the target
+//     address is known; unknown addresses stay hex exactly as in M3.1; the
+//     (nn) presentation set keeps its parentheses around the name; rel8 renders
+//     its TARGET address (addr + len + d, wrapped) and that target resolves;
+//   - resolution rules from src/disasm.ts's module header: addresses masked to
+//     16 bits, last definition wins on alias collisions, EQU symbols resolve
+//     like labels (they live in the same symbol table), and labels-off output
+//     is byte-identical to M3.1.
+
+/** Disassemble `bytes` placed at `addr` with a symbol table (labels on). */
+function oneL(bytes: number[], labels: Map<string, number>, addr = ORG): ReturnType<typeof disasmOne> {
+  return disasmOne(programReader(bytes, addr), addr, labels);
+}
+
+/** Disassemble an explicit entry stream at `addr` with a symbol table. */
+function oneLE(addr: number, entries: Array<[number, number]>, labels: Map<string, number>): ReturnType<typeof disasmOne> {
+  return disasmOne(mapReader(entries), addr, labels);
+}
+
+/**
+ * Shared symbol table for the hand-written cases. Addresses chosen so every
+ * expected text below is hand-computable: imm16 = lo | hi<<8, rel8 target =
+ * addr + len + d.
+ */
+const SYMS: Map<string, number> = new Map([
+  ['start', 0x8000],
+  ['loop', 0x8004],
+  ['near', 0x8010],
+  ['buf', 0x1234],
+  ['end', 0x4000],
+]);
+
+describe('disasm — label resolution: JP/CALL targets', () => {
+  // JP/CALL nn carry ADDR16() (opcode-table.ts: the 0xC0-0xFF family loop,
+  // case 2/3/4, plus the explicit 0xc3/0xcd entries) — the bare target renders
+  // the label name when known. cc names follow the same parity-bit split as
+  // M3.1 (op bit 5 selects PO/PE/P/M vs NZ/Z/NC/C; code = bits 3-4).
+  const cases: Array<[number[], string]> = [
+    [[0xc3, 0x00, 0x80], 'JP start'],
+    [[0xc3, 0x04, 0x80], 'JP loop'],
+    [[0xc3, 0x34, 0x12], 'JP buf'],
+    [[0xc3, 0x00, 0x40], 'JP end'],
+    [[0xc2, 0x00, 0x80], 'JP NZ,start'],
+    [[0xca, 0x04, 0x80], 'JP Z,loop'],
+    [[0xd2, 0x34, 0x12], 'JP NC,buf'],
+    [[0xda, 0x00, 0x40], 'JP C,end'],
+    [[0xe2, 0x00, 0x80], 'JP PO,start'],
+    [[0xea, 0x04, 0x80], 'JP PE,loop'],
+    [[0xf2, 0x34, 0x12], 'JP P,buf'],
+    [[0xfa, 0x00, 0x40], 'JP M,end'],
+    [[0xcd, 0x00, 0x80], 'CALL start'],
+    [[0xcc, 0x04, 0x80], 'CALL Z,loop'],
+    [[0xdc, 0x34, 0x12], 'CALL C,buf'],
+    [[0xec, 0x00, 0x80], 'CALL PE,start'],
+    [[0xfc, 0x04, 0x80], 'CALL M,loop'],
+  ];
+  for (const [bytes, text] of cases) {
+    it(`${stream(bytes)} → ${text}`, () => {
+      expect(oneL(bytes, SYMS)).toEqual({ text, len: bytes.length });
+    });
+  }
+});
+
+describe('disasm — label resolution: JR/DJNZ targets', () => {
+  // REL operands carry addr:true, so the rel8 TARGET address (addr + len + d,
+  // wrapped — not the displacement byte) resolves against the symbol table.
+  const cases: Array<[number, Array<[number, number]>, string, number]> = [
+    // forward: 0x8000 + 2 + 2 = 0x8004 = loop
+    [0x8000, [[0x8000, 0x18], [0x8001, 0x02]], 'JR loop', 2],
+    // backward: 0x8002 + 2 - 4 = 0x8000 = start
+    [0x8002, [[0x8002, 0x18], [0x8003, 0xfc]], 'JR start', 2],
+    [0x8000, [[0x8000, 0x20], [0x8001, 0x02]], 'JR NZ,loop', 2],
+    [0x8000, [[0x8000, 0x38], [0x8001, 0x02]], 'JR C,loop', 2],
+    // DJNZ at loop itself, d = -2: target = 0x8006 - 2 = 0x8004 (loop to self)
+    [0x8004, [[0x8004, 0x10], [0x8005, 0xfe]], 'DJNZ loop', 2],
+    [0x8000, [[0x8000, 0x10], [0x8001, 0x0e]], 'DJNZ near', 2], // 0x8002 + 14 = 0x8010
+    // 16-bit wrap: (0xffff + 2 + 2) mod 0x10000 = 0x0003 = low
+    [0xffff, [[0xffff, 0x18], [0x0000, 0x02]], 'JR low', 2],
+    // the rel8 base includes the prefix: DD 18 is 3 bytes, target = 0x8003 + 1
+    [0x8000, [[0x8000, 0xdd], [0x8001, 0x18], [0x8002, 0x01]], 'JR loop', 3],
+  ];
+  const WRAP: Map<string, number> = new Map([['low', 0x0003]]);
+  for (const [addr, entries, text, len] of cases) {
+    const labels = addr === 0xffff ? WRAP : SYMS;
+    it(`${stream(entries.map(([a, b]) => b))} @${hx(addr)} → ${text}`, () => {
+      expect(oneLE(addr, entries, labels)).toEqual({ text, len });
+    });
+  }
+});
+
+describe('disasm — label resolution: (nn) forms keep parentheses', () => {
+  // The (nn) presentation set (main 22/2a/32/3a, ED 43/4b/53/5b/63/6b/73/7b)
+  // wraps the resolved name in parentheses — the opcode byte discriminates, and
+  // the same bytes elsewhere carry no immediate, so the wrap is unambiguous.
+  const cases: Array<[number[], string]> = [
+    [[0x22, 0x34, 0x12], 'LD (buf),HL'],
+    [[0x22, 0x00, 0x80], 'LD (start),HL'],
+    [[0x2a, 0x34, 0x12], 'LD HL,(buf)'],
+    [[0x2a, 0x00, 0x40], 'LD HL,(end)'],
+    [[0x32, 0x34, 0x12], 'LD (buf),A'],
+    [[0x3a, 0x34, 0x12], 'LD A,(buf)'],
+    [[0xed, 0x43, 0x34, 0x12], 'LD (buf),BC'],
+    [[0xed, 0x4b, 0x34, 0x12], 'LD BC,(buf)'],
+    [[0xed, 0x53, 0x34, 0x12], 'LD (buf),DE'],
+    [[0xed, 0x5b, 0x34, 0x12], 'LD DE,(buf)'],
+    [[0xed, 0x63, 0x34, 0x12], 'LD (buf),HL'],
+    [[0xed, 0x6b, 0x34, 0x12], 'LD HL,(buf)'],
+    [[0xed, 0x73, 0x34, 0x12], 'LD (buf),SP'],
+    [[0xed, 0x7b, 0x34, 0x12], 'LD SP,(buf)'],
+  ];
+  for (const [bytes, text] of cases) {
+    it(`${stream(bytes)} → ${text}`, () => {
+      expect(oneL(bytes, SYMS)).toEqual({ text, len: bytes.length });
+    });
+  }
+});
+
+describe('disasm — label resolution: LD rr,nn immediates', () => {
+  // The table gives every LD rr,nn the same ADDR16() operand JP/CALL use
+  // (put(0x01 + b, 'LD', 3, 0, [PAIR(4), ADDR16()])), and the resolution rule
+  // covers every addr:true operand — so these resolve like JP targets (as real
+  // disassemblers also show `ld hl,buffer`), while imm8 never carries the flag.
+  const cases: Array<[number[], string]> = [
+    [[0x01, 0x00, 0x80], 'LD BC,start'],
+    [[0x11, 0x04, 0x80], 'LD DE,loop'],
+    [[0x21, 0x34, 0x12], 'LD HL,buf'],
+    [[0x31, 0x00, 0x40], 'LD SP,end'],
+  ];
+  for (const [bytes, text] of cases) {
+    it(`${stream(bytes)} → ${text}`, () => {
+      expect(oneL(bytes, SYMS)).toEqual({ text, len: bytes.length });
+    });
+  }
+});
+
+describe('disasm — label resolution: DD/FD indexed forms', () => {
+  // LD IX,nn / LD (nn),IX / LD IX,(nn) are INDEXED_16BIT entries reusing the
+  // main 0x21/0x22/0x2a table rows, so their imm16 operands resolve the same
+  // way; delegated ops (DD/FD + a non-indexed main opcode) keep the unprefixed
+  // text and resolve their operands identically.
+  const cases: Array<[number[], string]> = [
+    [[0xdd, 0x21, 0x00, 0x80], 'LD IX,start'],
+    [[0xfd, 0x21, 0x04, 0x80], 'LD IY,loop'],
+    [[0xdd, 0x22, 0x34, 0x12], 'LD (buf),IX'],
+    [[0xfd, 0x22, 0x34, 0x12], 'LD (buf),IY'],
+    [[0xdd, 0x2a, 0x34, 0x12], 'LD IX,(buf)'],
+    [[0xfd, 0x2a, 0x00, 0x40], 'LD IY,(end)'],
+    [[0xdd, 0x01, 0x00, 0x80], 'LD BC,start'], // delegated: LD BC,nn text, resolved operand
+    [[0xfd, 0x11, 0x04, 0x80], 'LD DE,loop'],
+  ];
+  for (const [bytes, text] of cases) {
+    it(`${stream(bytes)} → ${text}`, () => {
+      expect(oneL(bytes, SYMS)).toEqual({ text, len: bytes.length });
+    });
+  }
+});
+
+describe('disasm — label resolution: unknown targets stay hex', () => {
+  // An address with no symbol renders exactly the M3.1 hex16 — the name only
+  // replaces hex when the address is known.
+  const cases: Array<[number[], string]> = [
+    [[0xc3, 0x99, 0x99], 'JP 9999h'],
+    [[0x22, 0x99, 0x99], 'LD (9999h),HL'],
+    [[0x2a, 0x99, 0x99], 'LD HL,(9999h)'],
+    [[0x21, 0x99, 0x99], 'LD HL,9999h'],
+  ];
+  for (const [bytes, text] of cases) {
+    it(`${stream(bytes)} → ${text}`, () => {
+      expect(oneL(bytes, SYMS)).toEqual({ text, len: bytes.length });
+    });
+  }
+
+  it('an unknown rel8 target stays hex', () => {
+    // 0x8000 + 2 + 6 = 0x8008 — no symbol there.
+    expect(oneLE(0x8000, [[0x8000, 0x18], [0x8001, 0x06]], SYMS)).toEqual({ text: 'JR 8008h', len: 2 });
+  });
+});
+
+describe('disasm — label resolution: EQU symbols', () => {
+  it('an EQU symbol alone resolves like a label', () => {
+    const r = assemble('buf equ 0x8010\njp buf', { origin: ORG });
+    expect(r.errors).toEqual([]);
+    expect(r.labels.get('buf')).toBe(0x8010);
+    // jp buf at 0x8000 → c3 10 80.
+    expect(r.bytes).toEqual([0xc3, 0x10, 0x80]);
+    expect(disasmOne(programReader(r.bytes, r.origin), ORG, r.labels)).toEqual({ text: 'JP buf', len: 3 });
+  });
+
+  it('EQU expressions, mixed with labels and a port imm, resolve correctly', () => {
+    const r = assemble([
+      'buf   equ 0x8010',
+      'port  equ 0x34',
+      'half  equ buf/2',
+      '      jp buf',
+      '      call half',
+      '      out (port),a',
+      '      ld hl,buf',
+    ].join('\n'), { origin: ORG });
+    expect(r.errors).toEqual([]);
+    expect(r.labels.get('buf')).toBe(0x8010);
+    expect(r.labels.get('half')).toBe(0x4008); // 0x8010 / 2
+    // Hand-computed encodings: jp buf at 0x8000 → c3 10 80; call half at
+    // 0x8003 → cd 08 40 (0x4008 little-endian); out (port),a at 0x8006 →
+    // d3 34; ld hl,buf at 0x8008 → 21 10 80.
+    expect(r.bytes).toEqual([0xc3, 0x10, 0x80, 0xcd, 0x08, 0x40, 0xd3, 0x34, 0x21, 0x10, 0x80]);
+
+    const read = programReader(r.bytes, r.origin);
+    const expected: Array<[string, number]> = [
+      ['JP buf', 3],
+      ['CALL half', 3],
+      ['OUT (34h),A', 2], // port byte is imm8 — never resolves
+      ['LD HL,buf', 3],
+    ];
+    let addr = r.origin;
+    for (const [text, len] of expected) {
+      expect(disasmOne(read, addr, r.labels)).toEqual({ text, len });
+      addr += len;
+    }
+    expect(addr).toBe(r.origin + r.bytes.length);
+  });
+});
+
+describe('disasm — label resolution: ports, RST and imm8 never resolve', () => {
+  // Only addr:true operands resolve. Port bytes are IMM8, RST targets are
+  // fixed tokens, and ED (C) I/O carries no immediate — a symbol at the same
+  // value must NOT leak into the rendering.
+  const PSEUDO: Map<string, number> = new Map([
+    ['p34', 0x0034],
+    ['zero', 0x0000],
+    ['v28', 0x0028],
+  ]);
+  const cases: Array<[number[], string]> = [
+    [[0xd3, 0x34], 'OUT (34h),A'], // not OUT (p34),A
+    [[0xdb, 0x34], 'IN A,(34h)'],
+    [[0x3e, 0x34], 'LD A,34h'],    // imm8 operand: no addr flag
+    [[0xc7], 'RST 00h'],           // fixed token, even with 'zero' at 0x0000
+    [[0xef], 'RST 28h'],           // even with 'v28' at 0x0028
+    [[0xed, 0x79], 'OUT (C),A'],   // no immediate at all
+  ];
+  for (const [bytes, text] of cases) {
+    it(`${stream(bytes)} → ${text}`, () => {
+      expect(oneL(bytes, PSEUDO)).toEqual({ text, len: bytes.length });
+    });
+  }
+});
+
+describe('disasm — label resolution: aliases and 16-bit masking', () => {
+  it('several names at one address: the last definition wins', () => {
+    const two: Map<string, number> = new Map([['first', 0x8000], ['second', 0x8000]]);
+    expect(oneL([0xc3, 0x00, 0x80], two)).toEqual({ text: 'JP second', len: 3 });
+    const three: Map<string, number> = new Map([['a1', 0x8000], ['a2', 0x8000], ['a3', 0x8000]]);
+    expect(oneL([0xc3, 0x00, 0x80], three)).toEqual({ text: 'JP a3', len: 3 });
+  });
+
+  it('two labels on one line resolve to the last one', () => {
+    const r = assemble('start: loop: nop\njr start', { origin: ORG });
+    expect(r.errors).toEqual([]);
+    expect(r.labels.get('start')).toBe(ORG);
+    expect(r.labels.get('loop')).toBe(ORG);
+    // jr start at 0x8001 → d = 0x8000 - 0x8003 = -3 = 0xfd; the target 0x8000
+    // carries both names, and the last definition (loop) wins.
+    expect(r.bytes).toEqual([0x00, 0x18, 0xfd]);
+    expect(disasmOne(programReader(r.bytes, r.origin), ORG + 1, r.labels))
+      .toEqual({ text: 'JR loop', len: 2 });
+  });
+
+  it('symbol values beyond 16 bits mask into range', () => {
+    // Both mask directions of the documented rule: a label value above 0xffff
+    // indexes its low 16 bits, and the operand lookup masks the same way.
+    expect(oneL([0xc3, 0x00, 0x80], new Map([['high', 0x18000]])))
+      .toEqual({ text: 'JP high', len: 3 }); // 0x18000 & 0xffff = 0x8000
+    expect(oneL([0xc3, 0x00, 0x00], new Map([['low', 0x10000]])))
+      .toEqual({ text: 'JP low', len: 3 }); // 0x10000 & 0xffff = 0x0000
+  });
+
+  it('an EQU value beyond 16 bits masks through the assembler', () => {
+    const r = assemble('high equ 0x18000\njp 0x8000', { origin: ORG });
+    expect(r.errors).toEqual([]);
+    expect(r.labels.get('high')).toBe(0x18000);
+    expect(r.bytes).toEqual([0xc3, 0x00, 0x80]);
+    expect(disasmOne(programReader(r.bytes, r.origin), ORG, r.labels))
+      .toEqual({ text: 'JP high', len: 3 });
+  });
+});
+
+describe('disasm — labels-off output is M3.1-identical', () => {
+  // The same instruction streams as the resolution blocks above, but without a
+  // symbol table: every addr:true operand falls back to pure hex16, and an
+  // empty map behaves exactly like the argument-less call.
+  const cases: Array<[number[], string, number]> = [
+    [[0xc3, 0x00, 0x80], 'JP 8000h', 3],
+    [[0x22, 0x34, 0x12], 'LD (1234h),HL', 3],
+    [[0x2a, 0x00, 0x40], 'LD HL,(4000h)', 3],
+    [[0x21, 0x00, 0x80], 'LD HL,8000h', 3],
+    [[0xdd, 0x21, 0x00, 0x80], 'LD IX,8000h', 4],
+    [[0xed, 0x63, 0x34, 0x12], 'LD (1234h),HL', 4],
+  ];
+  for (const [bytes, text, len] of cases) {
+    it(`${stream(bytes)} → ${text} (no labels)`, () => {
+      expect(one(bytes)).toEqual({ text, len });
+      expect(disasmOne(programReader(bytes, ORG), ORG, new Map())).toEqual({ text, len });
+    });
+  }
+});
+
+describe('disasm — label resolution over assembled programs', () => {
+  it('assemble → disasm walk with labels matches hand-computed text', () => {
+    const source = [
+      'buf     equ 0x8100',
+      'start:  ld hl,(buf)',
+      '        jp start',
+      '        jr nz,loop',
+      '        ld (buf),a',
+      'loop:   djnz loop',
+      '        nop',
+    ].join('\n');
+    const r = assemble(source, { origin: ORG });
+    expect(r.errors).toEqual([]);
+    // Hand-computed encodings: ld hl,(buf) at 0x8000 → 2a 00 81; jp start at
+    // 0x8003 → c3 00 80; jr nz,loop at 0x8006 → d = 0x800b - 0x8008 = 3 →
+    // 20 03; ld (buf),a at 0x8008 → 32 00 81; djnz loop at 0x800b →
+    // d = 0x800b - 0x800d = -2 = 0xfe → 10 fe; nop at 0x800d → 00.
+    expect(r.bytes).toEqual([
+      0x2a, 0x00, 0x81, 0xc3, 0x00, 0x80, 0x20, 0x03,
+      0x32, 0x00, 0x81, 0x10, 0xfe, 0x00,
+    ]);
+    expect(r.labels.get('buf')).toBe(0x8100);
+    expect(r.labels.get('start')).toBe(ORG);
+    expect(r.labels.get('loop')).toBe(ORG + 0x0b);
+
+    const read = programReader(r.bytes, r.origin);
+    const expected: Array<[string, number]> = [
+      ['LD HL,(buf)', 3],
+      ['JP start', 3],
+      ['JR NZ,loop', 2],
+      ['LD (buf),A', 3],
+      ['DJNZ loop', 2],
+      ['NOP', 1],
+    ];
+    let addr = r.origin;
+    for (const [text, len] of expected) {
+      expect(disasmOne(read, addr, r.labels)).toEqual({ text, len });
+      addr += len;
+    }
+    // The walk consumes exactly the program: every len lines up with the
+    // instruction boundaries the assembler produced.
+    expect(addr).toBe(r.origin + r.bytes.length);
+  });
+});

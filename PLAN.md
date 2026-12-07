@@ -25,8 +25,8 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | Opcode handlers (`src/cpu/opcodes.ts`, `cb.ts`, `ed.ts`, `idx.ts`) | ✅ done (M1 + post-M1/M2 fixes) |
 | Entry point / UI wiring (`src/main.ts`) | ❌ missing — build expects it |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
-| Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1); labels (M3.2) + range API (M3.3) pending |
-| Tests (`test/`) | ✅ 549 passing (CPU, assembler, opcode table, disasm M3.1); round-trip corpus lands in M5 |
+| Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1), label resolution (M3.2, tested); range API (M3.3) pending |
+| Tests (`test/`) | ✅ 624 passing (CPU, assembler, opcode table, disasm M3.1+M3.2); round-trip corpus lands in M5 |
 
 ## Architecture
 
@@ -173,13 +173,37 @@ and each substep is verifiable on its own before the next starts:
       cc/pair-code slips, two arithmetic slips, disasm output format used as
       assembler input); fixed against the table, no src changes, so phase 3
       was a no-op.
-- [ ] **M3.2 — label resolution.** Accept the optional `labels` map returned
+- [x] **M3.2 — label resolution.** Accept the optional `labels` map returned
       by `assemble()` (labels + EQU symbols); build an address→name reverse
       lookup and resolve every `addr:true` operand (JP/CALL nn, JR/DJNZ
       targets, LD (nn),…) to its label when known, hex otherwise. Hex format
       documented in the module header, consistent with the table's `00h`-style
       RST operands. *Phase-2 focus:* known label → name, unknown → hex, EQU
       symbols, and both labels-on / labels-off output modes.
+      *Phase-1 result:* implemented — `disasmOne(read, addr, labels?)` takes
+      the assembler's symbol table; an internal `labelIndex()` inverts it
+      (16-bit masked; last definition wins on alias collisions) and every
+      `addr:true` operand (imm16 + rel8) renders the label name when known,
+      hex16 otherwise — the (nn) forms keep their parentheses. Labels-off
+      output is byte-identical to M3.1: typecheck green, all 549 existing
+      tests green, smoke-checked against an assembled program.
+      *Phase-2 result:* `test/disasm.test.ts` — 75 new tests (297 in the
+      file): JP/CALL bare + cc targets, JR/DJNZ rel8 targets (forward,
+      backward, self-loop, 16-bit wrap, prefixed base), (nn) forms keeping
+      parentheses (main 22/2a/32/3a + all eight ED pairs), LD rr,nn
+      immediates (the table's ADDR16 flag), DD/FD indexed + delegated forms,
+      unknown targets staying hex, EQU symbols (alone, expressions, mixed
+      with labels), ports/RST/imm8 never resolving, alias collisions (last
+      definition wins, incl. two labels on one line through the assembler)
+      and 16-bit masking both ways, labels-off identical to M3.1 (no-arg ≡
+      empty map), and an assemble→disasm label walk over a hand-computed
+      program. First run: 1 failure — a wrong expectation (hand slip: `loop:`
+      lands at 0x800b, not 0x800a, after the 3-byte `ld (buf),a`; the
+      golden-tested assembler's `20 03`/`10 fe` encodings confirmed it).
+      *Phase-3 result:* the single failure triaged as a wrong expectation
+      (arithmetic in the test, src untouched per the assembler cross-check);
+      fixed in the test, no src changes — phase 3 was a no-op, 624 tests +
+      typecheck green.
 - [ ] **M3.3 — range API for the memory pane.** `disasmRange(read, start,
       end)` → `{ addr, text, len }[]` covering a window, so M4 can render the
       `.dis` column, mark instruction starts (highlight the one at PC) and
@@ -248,5 +272,7 @@ tokenizer, two-pass assembler, and the shared opcode table all typecheck; the
 table passed an ad-hoc consistency sweep against `encodeInstr`, `MNEMONICS`
 and the CPU flag behaviour. M3.1 (single-instruction disassembly) is done —
 implement → test → fix phases complete, 222 tests green with no src changes
-in the fix phase. Next: **M3.2** — label resolution, then M3.3 (range API).
-M4–M6 follow in order.
+in the fix phase. M3.2 (label resolution) is done — all three phases
+complete: 75 new tests (624 total), the one first-run failure was a wrong
+expectation fixed in the test with no src changes. Next: **M3.3 (range
+API)**, then M4 (UI wiring). M4–M6 follow in order.

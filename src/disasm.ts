@@ -1,8 +1,9 @@
-// Z80 disassembler — PLAN.md M3 substep 1 (single-instruction decode + render).
+// Z80 disassembler — PLAN.md M3 substep 1 (single-instruction decode + render)
+// and substep 2 (M3.2, label resolution).
 //
-// Public API: disasmOne(read, addr) → { text, len }. The structured decode
-// (entry + op byte + operand bytes + prefix context) stays internal: its only
-// consumer is the renderer below.
+// Public API: disasmOne(read, addr, labels?) → { text, len }. The structured
+// decode (entry + op byte + operand bytes + prefix context) stays internal:
+// its only consumer is the renderer below.
 //
 // Build-on-the-shared-table rule (PLAN convention): every length and every
 // operand layout comes from src/asm/opcode-table.ts via mainEntry()/
@@ -19,8 +20,8 @@
 // 16-bit wrapped like Z80.read8) rather than the Z80 class, so tests can
 // decode a plain assembled buffer (M3.3 relies on this).
 //
-// Text / number formats (single source of truth for M3.2's label resolution;
-// hex style follows the table's '00h'-style RST operands):
+// Text / number formats (hex style follows the table's '00h'-style RST
+// operands; label resolution layers names over these — see below):
 //   - 8-bit immediates and raw bytes: two lowercase hex digits + 'h' (05h, 0ffh);
 //   - 16-bit immediates / addresses: four lowercase hex digits + 'h' (8000h);
 //   - rel8 renders as its TARGET address = addr + len + d (wrapped to 16 bits),
@@ -32,6 +33,20 @@
 //   - undefined opcodes render as their raw bytes, space-separated (edh 71h),
 //     so the memory pane never shows a hole — including a lone prefix whose
 //     following byte is undefined.
+//
+// Label resolution (M3.2): the optional `labels` argument is the assembler's
+// symbol table (labels + EQU symbols, name → address, as returned by
+// assemble()). It is inverted into an address → name index — addresses masked
+// to 16 bits, and when several names share one address the last definition
+// wins (source order), so alias stacks like `start:`/`loop:` resolve to the
+// name defined last. Every addr:true operand then renders its label name when
+// the address is known and hex16 otherwise: JP/CALL nn (bare), JR/DJNZ targets
+// (the rel8 target address, not the displacement byte), and the (nn)
+// memory-transfer forms LD (nn),… / LD …,(nn) (parenthesised, as above) —
+// including the DD/FD indexed forms LD IX,nn / LD (nn),IX / LD IX,(nn).
+// Port bytes stay plain imm8 and RST targets are fixed tokens, so neither
+// resolves. Without the map — or for an unknown address — output stays pure
+// hex exactly as in M3.1.
 //
 // Presentation rules the table deliberately does not carry (its header leaves
 // them to the disassembler; they affect rendering only, never lengths):
@@ -241,6 +256,8 @@ interface RenderCtx {
   targetBase: number;
   /** True for INDEXED_16BIT ops under a prefix (the idx.ts special-case set). */
   indexed16: boolean;
+  /** Address → label name index (M3.2); empty when labels are off. */
+  labels: Map<number, string>;
 }
 
 /** Extract `bits` at `bit` from the op byte (LSB = 0). */
@@ -251,6 +268,26 @@ function field(op: number, bit: number, bits: number): number {
 function dispText(disp: number): string {
   const s = signed8(disp);
   return s < 0 ? `-${hex8(-s)}` : `+${hex8(s)}`;
+}
+
+/** Shared empty index for the labels-off case (never mutated). */
+const NO_LABELS: Map<number, string> = new Map();
+
+/**
+ * Invert the assembler's symbol table (labels + EQU symbols, name → address)
+ * into the address → name index the renderer resolves against (M3.2).
+ * Addresses are masked to 16 bits; when several names share one address the
+ * last definition wins (source order).
+ */
+function labelIndex(labels: Map<string, number>): Map<number, string> {
+  const index = new Map<number, string>();
+  for (const [name, addr] of labels) index.set(addr & 0xffff, name);
+  return index;
+}
+
+/** Render an addr:true operand value: its label name when known, else hex16. */
+function addrText(ctx: RenderCtx, v: number): string {
+  return ctx.labels.get(v & 0xffff) ?? hex16(v);
 }
 
 /**
@@ -292,11 +329,14 @@ function renderOperand(op: Operand, d: Decoded, ctx: RenderCtx, nextByte: () => 
       const lo = nextByte();
       const hi = nextByte();
       const v = lo | (hi << 8);
-      return PARENS_IMM_OPS.has(d.op) ? `(${hex16(v)})` : hex16(v);
+      // addr:true immediates resolve to their label when one is known (M3.2);
+      // the (nn) presentation set still wraps the result in parentheses.
+      const text = op.addr ? addrText(ctx, v) : hex16(v);
+      return PARENS_IMM_OPS.has(d.op) ? `(${text})` : text;
     }
     case 'rel8': {
       const target = (ctx.targetBase + signed8(nextByte())) & 0xffff;
-      return hex16(target);
+      return op.addr ? addrText(ctx, target) : hex16(target);
     }
     case 'fixed':
       // Under a DD/FD prefix the HL slot of EX (SP),… / LD SP,… names the
@@ -319,9 +359,12 @@ function renderDecoded(d: Decoded, ctx: RenderCtx): string {
  * Disassemble the single instruction at `addr`. `read` fetches memory bytes;
  * `len` covers every prefix byte consumed. Undefined opcodes render as raw
  * hex bytes (EDh 71h) so the memory pane never shows a hole — including a lone
- * prefix whose following byte is undefined. Label resolution lands in M3.2.
+ * prefix whose following byte is undefined. The optional `labels` map is the
+ * assembler's symbol table (labels + EQU symbols); every addr:true operand
+ * then renders its label name when the target address is known and hex16
+ * otherwise (M3.2 — see the module header for the resolution rules).
  */
-export function disasmOne(read: Read8, addr: number): DisasmResult {
+export function disasmOne(read: Read8, addr: number, labels?: Map<string, number>): DisasmResult {
   const at = addr & 0xffff;
   const result = decode(read, at);
   if (!('entry' in result)) return { text: result.text, len: result.len };
@@ -331,6 +374,7 @@ export function disasmOne(read: Read8, addr: number): DisasmResult {
     disp: result.disp,
     targetBase: (at + result.len) & 0xffff,
     indexed16: result.prefix !== null && INDEXED_16BIT.includes(result.op),
+    labels: labels ? labelIndex(labels) : NO_LABELS,
   };
   return { text: renderDecoded(result, ctx), len: result.len };
 }
