@@ -23,7 +23,7 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | UI shell (`index.html` — 3-pane grid, dark theme, all controls) | ✅ done |
 | CPU core (`src/cpu/cpu.ts` — state, register pairs, flags, ALU helpers, fetch/stack, dispatch in `step()`) | ✅ done |
 | Opcode handlers (`src/cpu/opcodes.ts`, `cb.ts`, `ed.ts`, `idx.ts`) | ✅ done (M1 + post-M1/M2 fixes) |
-| Entry point / UI wiring (`src/main.ts`) | ❌ missing — build expects it |
+| Entry point / UI wiring (`src/main.ts`) | ✅ done — M4 substeps A+B (load/render pipeline + interactive layer) |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
 | Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1), label resolution (M3.2), `disasmRange()` (M3.3), all tested |
 | Tests (`test/`) | ✅ 637 passing (CPU, assembler, opcode table, disasm M3.1–M3.3); exhaustive round-trip corpus lands in M5 |
@@ -253,20 +253,45 @@ and each substep is verifiable on its own before the next starts:
       no-op, typecheck + 637 tests green.
 
 ### M4 — UI wiring (`src/main.ts`)
-- [ ] Load: prefill `#source` with a starter program (e.g. clear screen /
+- [x] Load: prefill `#source` with a starter program (e.g. clear screen /
       simple loop), assemble, load at origin (default `0x8000`… or configurable
       `org`; start PC there), render initial state.
-- [ ] Buttons: `#btn-assemble` (assemble + reload), `#btn-reset` (CPU reset +
+- [x] Buttons: `#btn-assemble` (assemble + reload), `#btn-reset` (CPU reset +
       reassemble), `#btn-step` (one `step()`, re-render), `#btn-run` (run until
       breakpoint / halt / N-step safety limit, then re-render).
-- [ ] Memory view `#mem-view`: render a window around PC (say 16 lines × 16
+- [x] Memory view `#mem-view`: render a window around PC (say 16 lines × 16
       bytes), address gutter, hex bytes (`.bytes .cur` for the byte under PC),
       ASCII + disassembly columns, `.mrow.pc` highlight, `.mrow.bp` breakpoint
       marker; click row toggles breakpoint.
-- [ ] Registers `#registers`: AF/BC/DE/HL (+ alternate set) with `td.pair`
+- [x] Registers `#registers`: AF/BC/DE/HL (+ alternate set) with `td.pair`
       warning class when low byte of a pair changed; flags `#flags` with
       `.flag.set/.clear`; `#misc`: I, R, IM, SP, PC, halted, T-state counter.
-- [ ] `#status`: errors from assembler (line numbers) or "halted at 0x…".
+- [x] `#status`: errors from assembler (line numbers) or "halted at 0x…".
+
+Split into two substeps — A: load + render pipeline, B: interactive layer.
+Both end with typecheck + build + the 637-test suite green and a headless
+browser smoke pass (Playwright driving the real page; the script stays
+outside the repo since DOM testing would need a new dependency).
+
+*Substep A result:* `src/main.ts` — boot pipeline: starter program prefilled,
+assembled, loaded at its origin, PC parked there, `renderAll()` over
+registers/flags/misc/memory; the 16×16 memory window centred on PC renders
+hex + ASCII + the `.dis` column from `disasmRange()`, with the executed/
+breakpoint sets and `data-addr` row attributes pre-wired for B. No state
+lives in the DOM (PLAN design rule).
+*Substep B result:* button handlers (Assemble/Reset = reload via
+`loadProgram()`; Step = one `step()`; Run = until breakpoint / halt /
+100,000-step cap), `.executed` tagging per instruction (length from
+`disasmOne()` — the shared table stays the single source of truth for
+lengths), T-state accumulation, click-to-toggle breakpoints (delegated on
+`#mem-view` so they survive re-renders), and the `td.pair` warning when a
+pair's low byte moved alone since the previous render (AF exempt — its low
+byte is F, and flag-only changes are the norm). Browser smoke: 37 checks —
+step/run/breakpoint/halt/assembler-error paths, pair warning, executed
+tagging, reset; first run: 3 failures, all wrong test expectations (fresh-CPU
+register values after load/reset; the `.pc` row highlight is 16-byte
+granular, not the PC itself), fixed in the test, no src changes. No engine
+changes were needed — `step()`'s T-cost and `halted` covered everything.
 
 ### M5 — Tests
 - [x] `test/cpu.test.ts` (+ `test/cpu-prefixes.test.ts`, `test/helpers.ts`) —
@@ -316,5 +341,9 @@ expectation fixed in the test with no src changes. M3.3 (range API) is done —
 all three phases complete: `disasmRange()` implemented, 13 new tests
 (637 total) covering window semantics, reader forms, label resolution and
 the round-trip sanity pass; the five first-run failures were all wrong
-expectations fixed in the tests, no src changes. Next: **M4 (UI wiring)**,
-then M5–M6 in order.
+expectations fixed in the tests, no src changes. M4 (UI wiring) is done —
+substep A (load + render pipeline) and substep B (buttons, step/run,
+breakpoints, executed tagging, td.pair warning), verified by a 37-check
+headless browser smoke pass; typecheck + the 637-test suite stayed green
+throughout and no engine changes were needed. Next: **M5's remaining
+exhaustive disasm round-trip corpus**, then M6 polish.

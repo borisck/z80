@@ -1,19 +1,22 @@
-// UI wiring — PLAN.md M4, substep A: initial load + render pipeline.
+// UI wiring — PLAN.md M4 (substeps A + B): load/render pipeline + interactive layer.
 //
 // Boots the debugger: prefills #source with a starter program, assembles it,
 // loads the image at its origin, parks PC there, and renders the full state —
 // registers (incl. the alternate set), flag chips, misc (I/R/IM/SP/PC/halted/
 // T), the memory + disassembly window around PC, assembler output and status.
-// Substep B adds the interactive layer on top: button handlers (assemble /
-// reset / step / run), click-to-toggle breakpoints, .executed byte tagging as
-// instructions run, and the td.pair change warning. The render hooks those
-// need already exist here: the executed/breakpoint sets the memory renderer
-// honors, and the data-addr attributes on every row.
+//
+// Interactive layer (substep B): Assemble/Reset reload the program, Step runs
+// one instruction, Run runs until a breakpoint, halt, or the step-limit safety
+// cap; clicking a memory row toggles a breakpoint; executed instructions get
+// tagged .executed as they run; and a pair whose low byte moved alone since
+// the previous render gets the td.pair warning (the classic "meant the whole
+// pair" slip, e.g. `inc c` vs `inc bc`; AF is exempt — its low byte is F, and
+// flag-only changes are the norm, not a warning signal).
 //
 // Design rules (PLAN): the UI stays dumb — no state lives in the DOM; every
 // pane renders from CPU state + the last assemble result through renderAll().
 // Instruction lengths and label names come from the shared opcode table via
-// disasmRange() (M3.3) — nothing is re-derived here.
+// disasmOne()/disasmRange() (M3) — nothing is re-derived here.
 //
 // Number formats: register/flag/misc panes show bare lowercase hex (4 digits
 // for 16-bit, 2 for 8-bit); the disassembly column keeps the table's
@@ -23,7 +26,7 @@
 import { Z80 } from './cpu/cpu';
 import { assemble, DEFAULT_ORIGIN } from './asm/assembler';
 import type { AssembleResult } from './asm/assembler';
-import { disasmRange } from './disasm';
+import { disasmOne, disasmRange } from './disasm';
 import type { RangeEntry } from './disasm';
 
 // ---- DOM ----------------------------------------------------------------------
@@ -41,6 +44,10 @@ const flagsEl = req<HTMLElement>('#flags');
 const miscEl = req<HTMLElement>('#misc');
 const memViewEl = req<HTMLElement>('#mem-view');
 const statusEl = req<HTMLElement>('#status');
+const btnAssembleEl = req<HTMLButtonElement>('#btn-assemble');
+const btnResetEl = req<HTMLButtonElement>('#btn-reset');
+const btnStepEl = req<HTMLButtonElement>('#btn-step');
+const btnRunEl = req<HTMLButtonElement>('#btn-run');
 
 // ---- session state (no state lives in the DOM — PLAN design rule) ------------
 
@@ -53,13 +60,16 @@ let origin = DEFAULT_ORIGIN;
 /** Length of the loaded program in bytes (the disasm sweep range). */
 let progLen = 0;
 /** Addresses of executed bytes (rendered via .executed); cleared on load.
- *  Marking happens as instructions execute — M4 substep B. */
+ *  Marked as instructions execute — see markExecuted(). */
 const executed = new Set<number>();
-/** Breakpoint addresses (rendered via .bp row markers); click-toggling is
- *  substep B. */
+/** Breakpoint addresses (rendered via .bp row markers); toggled by clicking
+ *  rows in #mem-view (wired at the bottom). */
 const breakpoints = new Set<number>();
-/** Accumulated T-states; step()/run accumulate them — substep B. */
+/** Accumulated T-states; step()/run accumulate them. */
 let tStates = 0;
+/** Pair values at the previous render — the td.pair warning diffs against
+ *  these. null until the first render after a load, so loading never warns. */
+let prevPairs: number[] | null = null;
 
 // ---- formatting helpers ---------------------------------------------------------
 
@@ -81,10 +91,28 @@ function renderRegisters(): void {
     ['AF', cpu.af], ['BC', cpu.bc], ['DE', cpu.de], ['HL', cpu.hl],
     ["AF'", cpu.af2], ["BC'", cpu.bc2], ["DE'", cpu.de2], ["HL'", cpu.hl2],
   ];
+  // td.pair warning: the low byte moved since the previous render while the
+  // high byte didn't — a half-pair edit where the whole pair was likely meant
+  // (`inc c` vs `inc bc`). AF/AF' are exempt (their low byte is F; flag-only
+  // changes are the norm). The snapshot updates every render, so the warning
+  // covers exactly the changes since the last one.
+  const warned = new Set<number>();
+  const prev = prevPairs;
+  if (prev !== null) {
+    rows.forEach(([name, v], i) => {
+      const p = prev[i];
+      if (p === undefined || name === 'AF' || name === "AF'") return;
+      if ((v & 0xff) !== (p & 0xff) && ((v >> 8) & 0xff) === ((p >> 8) & 0xff)) {
+        warned.add(i);
+      }
+    });
+  }
   registersEl.innerHTML = rows
-    .map(([name, v]) => `<tr><td class="name">${name}</td><td class="val">${hex4(v)}</td></tr>`)
+    .map(([name, v], i) =>
+      `<tr><td class="name">${name}</td>` +
+      `<td class="val${warned.has(i) ? ' pair' : ''}">${hex4(v)}</td></tr>`)
     .join('');
-  // Substep B: td.pair warning class when a pair's low byte changed.
+  prevPairs = rows.map(([, v]) => v);
 }
 
 function renderFlags(): void {
@@ -165,7 +193,7 @@ function renderAll(): void {
 const STARTER = `\
 ; Z80 starter — sums 1..10 into HL, then halts.
 ; Expected: HL = 0037h (55) when the halt is reached.
-; The buttons are wired in M4 substep B; the program loads on start.
+; Assemble / Reset / Step / Run are wired; the program loads on start.
         org 0x8000
 start:  ld   hl, 0
         ld   bc, 10
@@ -210,9 +238,84 @@ function loadProgram(): void {
   cpu.pc = origin;
   executed.clear();
   tStates = 0;
+  prevPairs = null;
   statusEl.textContent = `loaded ${progLen} bytes at ${hex4(origin)}`;
   renderAll();
 }
+
+// ---- execution control (substep B) -----------------------------------------------
+
+/** Safety cap for Run: a runaway loop (`jr $`-style) can't hang the tab
+ *  forever. Generous for a step-through debugger; M6 polish may make it
+ *  configurable or chunked so long runs stay responsive. */
+const RUN_STEP_LIMIT = 100_000;
+
+/** Tag the bytes of the instruction at `addr` as executed. The length comes
+ *  from the shared opcode table via disasmOne() — the disasm module is the
+ *  single source of truth for instruction length (PLAN design rule). Tagged
+ *  before the step, so a self-modifying write lands on the fetched bytes. */
+function markExecuted(addr: number): void {
+  const { len } = disasmOne(cpu.mem, addr);
+  for (let k = 0; k < len; k++) executed.add((addr + k) & 0xffff);
+}
+
+/** One instruction: tag its bytes, accumulate T, report a halt. The caller
+ *  re-renders. */
+function stepOnce(): void {
+  if (cpu.halted) {
+    statusEl.textContent = 'CPU halted — assemble or reset to continue';
+    return;
+  }
+  const pc = cpu.pc;
+  markExecuted(pc);
+  tStates += cpu.step();
+  if (cpu.halted) statusEl.textContent = `halted at 0x${hex4(cpu.pc)}`;
+}
+
+/** Run until a breakpoint, halt, or RUN_STEP_LIMIT. Breakpoints are checked
+ *  *before* each instruction, so a breakpointed instruction never executes.
+ *  Ends with renderAll(). */
+function runToStop(): void {
+  if (cpu.halted) {
+    statusEl.textContent = 'CPU halted — assemble or reset to continue';
+    return;
+  }
+  let steps = 0;
+  while (!cpu.halted && steps < RUN_STEP_LIMIT && !breakpoints.has(cpu.pc)) {
+    markExecuted(cpu.pc);
+    tStates += cpu.step();
+    steps++;
+  }
+  if (cpu.halted) {
+    statusEl.textContent = `halted at 0x${hex4(cpu.pc)} after ${steps} steps`;
+  } else if (breakpoints.has(cpu.pc)) {
+    statusEl.textContent = `breakpoint at 0x${hex4(cpu.pc)} after ${steps} steps`;
+  } else {
+    statusEl.textContent = `step limit (${RUN_STEP_LIMIT}) reached at PC 0x${hex4(cpu.pc)}`;
+  }
+  renderAll();
+}
+
+// ---- event wiring (substep B) --------------------------------------------------------
+
+btnAssembleEl.addEventListener('click', loadProgram);
+// PLAN: Reset = CPU reset + reassemble — which is exactly loadProgram().
+btnResetEl.addEventListener('click', loadProgram);
+btnStepEl.addEventListener('click', () => { stepOnce(); renderAll(); });
+btnRunEl.addEventListener('click', runToStop);
+
+// Breakpoints: click a memory row to toggle its address. Delegated on the
+// container so the handler survives renderMemory()'s innerHTML rebuild; each
+// row carries its address in data-addr.
+memViewEl.addEventListener('click', (ev) => {
+  const row = (ev.target as HTMLElement).closest('.mrow');
+  const addrAttr = row?.getAttribute('data-addr');
+  if (typeof addrAttr !== 'string') return;
+  const addr = parseInt(addrAttr, 16);
+  if (breakpoints.has(addr)) breakpoints.delete(addr);
+  else breakpoints.add(addr);
+  renderMemory();
+});
 
 // ---- boot (module scripts are deferred, so the DOM is ready here) ----------------
 
