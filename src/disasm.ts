@@ -1,9 +1,13 @@
-// Z80 disassembler — PLAN.md M3 substep 1 (single-instruction decode + render)
-// and substep 2 (M3.2, label resolution).
+// Z80 disassembler — PLAN.md M3 substeps: 1 (M3.1, single-instruction decode +
+// render), 2 (M3.2, label resolution), 3 (M3.3, the range API the memory pane
+// needs).
 //
-// Public API: disasmOne(read, addr, labels?) → { text, len }. The structured
-// decode (entry + op byte + operand bytes + prefix context) stays internal:
-// its only consumer is the renderer below.
+// Public API: disasmOne(read, addr, labels?) → { text, len } for one
+// instruction; disasmRange(read, start, end, labels?) → { addr, text, len }[]
+// for every instruction that starts inside a window — M4 renders the `.dis`
+// column from it, marks instruction starts (the one at PC), and tags
+// already-run bytes. The structured decode (entry + op byte + operand bytes +
+// prefix context) stays internal: its only consumer is the renderer below.
 //
 // Build-on-the-shared-table rule (PLAN convention): every length and every
 // operand layout comes from src/asm/opcode-table.ts via mainEntry()/
@@ -16,9 +20,19 @@
 //   - DD/FD op in INDEXED_16BIT or delegated: prefix + op + immediates;
 //   - len always covers every prefix byte consumed.
 //
-// Memory access goes through a read8-style reader callback (addr → byte,
-// 16-bit wrapped like Z80.read8) rather than the Z80 class, so tests can
-// decode a plain assembled buffer (M3.3 relies on this).
+// Memory access goes through a read8-style reader — a callback (addr → byte,
+// 16-bit wrapped like Z80.read8) or a plain Uint8Array image (reads past its
+// end return 0) — rather than the Z80 class, so tests can decode a plain
+// assembled buffer.
+//
+// Range semantics (M3.3): disasmRange(read, start, end) covers the half-open
+// window [start, end) — addresses masked to 16 bits, so a wrapped window
+// (start > end) works too. Every instruction that STARTS inside the window is
+// included whole, even when its bytes run past `end` (the reader fetches them;
+// an image is zero-filled beyond its end) — the window is never cut
+// mid-instruction, so the pane's instruction-start markers stay valid. start ===
+// end yields an empty array. The symbol table is inverted once for the whole
+// range, not per instruction.
 //
 // Text / number formats (hex style follows the table's '00h'-style RST
 // operands; label resolution layers names over these — see below):
@@ -84,12 +98,31 @@ import {
 /** Memory reader: address → byte. The disassembler masks to 16 bits itself. */
 export type Read8 = (addr: number) => number;
 
+/**
+ * Anything the public API accepts as memory: a reader callback (e.g. a bound
+ * `cpu.read8`, or a window into a larger image) or a plain memory image. Reads
+ * past the end of an image return 0.
+ */
+export type MemorySource = Read8 | Uint8Array;
+
 /** One disassembled instruction. */
 export interface DisasmResult {
   /** Mnemonic + operands text, or raw hex bytes when undefined. */
   text: string;
   /** Bytes consumed, every prefix included (the next instruction starts here). */
   len: number;
+}
+
+/** One instruction within a disasmRange() window (M3.3). */
+export interface RangeEntry extends DisasmResult {
+  /** Address the instruction starts at (16-bit masked). */
+  addr: number;
+}
+
+/** Normalize either reader form to a callback. */
+function toReader(source: MemorySource): Read8 {
+  if (typeof source === 'function') return source;
+  return (addr) => source[addr & 0xffff] ?? 0;
 }
 
 // ---- internal decode -----------------------------------------------------------
@@ -356,15 +389,11 @@ function renderDecoded(d: Decoded, ctx: RenderCtx): string {
 // ---- public API ---------------------------------------------------------------------
 
 /**
- * Disassemble the single instruction at `addr`. `read` fetches memory bytes;
- * `len` covers every prefix byte consumed. Undefined opcodes render as raw
- * hex bytes (EDh 71h) so the memory pane never shows a hole — including a lone
- * prefix whose following byte is undefined. The optional `labels` map is the
- * assembler's symbol table (labels + EQU symbols); every addr:true operand
- * then renders its label name when the target address is known and hex16
- * otherwise (M3.2 — see the module header for the resolution rules).
+ * Disassemble the single instruction at `addr` against a pre-built address →
+ * name index (NO_LABELS for the labels-off case). Shared by disasmOne() and
+ * disasmRange(), which inverts the symbol table once for the whole window.
  */
-export function disasmOne(read: Read8, addr: number, labels?: Map<string, number>): DisasmResult {
+function disasmIndexed(read: Read8, addr: number, labels: Map<number, string>): DisasmResult {
   const at = addr & 0xffff;
   const result = decode(read, at);
   if (!('entry' in result)) return { text: result.text, len: result.len };
@@ -374,7 +403,55 @@ export function disasmOne(read: Read8, addr: number, labels?: Map<string, number
     disp: result.disp,
     targetBase: (at + result.len) & 0xffff,
     indexed16: result.prefix !== null && INDEXED_16BIT.includes(result.op),
-    labels: labels ? labelIndex(labels) : NO_LABELS,
+    labels,
   };
   return { text: renderDecoded(result, ctx), len: result.len };
+}
+
+/**
+ * Disassemble the single instruction at `addr`. `read` fetches memory bytes
+ * (reader callback or plain image); `len` covers every prefix byte consumed.
+ * Undefined opcodes render as raw hex bytes (EDh 71h) so the memory pane never
+ * shows a hole — including a lone prefix whose following byte is undefined.
+ * The optional `labels` map is the assembler's symbol table (labels + EQU
+ * symbols); every addr:true operand then renders its label name when the
+ * target address is known and hex16 otherwise (M3.2 — see the module header
+ * for the resolution rules).
+ */
+export function disasmOne(read: MemorySource, addr: number, labels?: Map<string, number>): DisasmResult {
+  return disasmIndexed(toReader(read), addr, labels ? labelIndex(labels) : NO_LABELS);
+}
+
+/**
+ * Disassemble every instruction that STARTS inside the half-open window
+ * [start, end) (16-bit masked; a wrapped window — start > end — works too).
+ * An instruction straddling `end` is included whole: its bytes past the window
+ * are fetched through the reader, so the pane's instruction-start markers are
+ * never cut mid-instruction. start === end yields an empty array. `labels`
+ * works exactly as in disasmOne(); the symbol table is inverted once for the
+ * whole range (M3.3 — see the module header for the range semantics).
+ */
+export function disasmRange(
+  read: MemorySource,
+  start: number,
+  end: number,
+  labels?: Map<string, number>,
+): RangeEntry[] {
+  const fetch = toReader(read);
+  const index = labels ? labelIndex(labels) : NO_LABELS;
+  const from = start & 0xffff;
+  const size = ((end & 0xffff) - from) & 0xffff;
+  const out: RangeEntry[] = [];
+  let addr = from;
+  let consumed = 0;
+  // len is always ≥ 1 (even a raw undefined byte), so this terminates; the
+  // consumed counter also bounds wrapped windows whose `end` a long
+  // instruction could jump over.
+  while (consumed < size) {
+    const r = disasmIndexed(fetch, addr, index);
+    out.push({ addr, text: r.text, len: r.len });
+    addr = (addr + r.len) & 0xffff;
+    consumed += r.len;
+  }
+  return out;
 }

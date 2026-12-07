@@ -25,8 +25,8 @@ step-through debugging UI. No backend: everything runs client-side; the only
 | Opcode handlers (`src/cpu/opcodes.ts`, `cb.ts`, `ed.ts`, `idx.ts`) | ✅ done (M1 + post-M1/M2 fixes) |
 | Entry point / UI wiring (`src/main.ts`) | ❌ missing — build expects it |
 | Assembler (`src/asm/`) | ✅ done — `tokens.ts`, `assembler.ts`, `opcode-table.ts` (M2) |
-| Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1), label resolution (M3.2, tested); range API (M3.3) pending |
-| Tests (`test/`) | ✅ 624 passing (CPU, assembler, opcode table, disasm M3.1+M3.2); round-trip corpus lands in M5 |
+| Disassembler (`src/disasm.ts`) | ✅ done — `disasmOne()` (M3.1), label resolution (M3.2), `disasmRange()` (M3.3), all tested |
+| Tests (`test/`) | ✅ 637 passing (CPU, assembler, opcode table, disasm M3.1–M3.3); exhaustive round-trip corpus lands in M5 |
 
 ## Architecture
 
@@ -204,15 +204,53 @@ and each substep is verifiable on its own before the next starts:
       (arithmetic in the test, src untouched per the assembler cross-check);
       fixed in the test, no src changes — phase 3 was a no-op, 624 tests +
       typecheck green.
-- [ ] **M3.3 — range API for the memory pane.** `disasmRange(read, start,
+- [x] **M3.3 — range API for the memory pane.** `disasmRange(read, start,
       end)` → `{ addr, text, len }[]` covering a window, so M4 can render the
       `.dis` column, mark instruction starts (highlight the one at PC) and
       tag already-run bytes (`.executed`). Memory access goes through a
       `read8`-style reader (callback or `Uint8Array`) rather than the `Z80`
       class directly, so tests can decode a plain assembled buffer.
+      *Phase-1 result:* implemented — `disasmRange(read, start, end, labels?)`
+      → `{ addr, text, len }[]` (new `RangeEntry`) covering the half-open
+      window [start, end), 16-bit masked (wrapped windows included); every
+      instruction that starts inside the window is included whole even when it
+      straddles `end`; start === end → empty array. Readers now accept a
+      callback or a plain `Uint8Array` image (past-the-end reads return 0) in
+      both public APIs (`MemorySource`); the symbol table is inverted once per
+      range via the shared `disasmIndexed()` core. Typecheck green, 624
+      existing tests green, smoke-checked (buffer tiling ≡ disasmOne, straddle,
+      wrap-around, jump-over termination, labels, Uint8Array form). Note for
+      phase 2 / M5: the assembler accepts decimal/0x/0b literals only (no `h`
+      suffix — tokens.ts), while disasm renders `05h`/`8000h`, so the
+      re-assemble step needs number-format normalization — disasm text is not
+      directly re-assemblable as-is.
       *Phase-2 focus:* a quick round-trip sanity pass (assemble → disassemble
       → re-assemble → identical bytes) plus window-boundary cases (an
       instruction straddling `end`); the exhaustive corpus stays in M5.
+      *Phase-2 result:* `test/disasm.test.ts` — 13 new tests (310 in the
+      file): window semantics (start === end → empty; whole-program window
+      tiles exactly and ≡ disasmOne at every address; half-open sub-window;
+      an instruction straddling `end` included whole once — incl. a window
+      starting mid-instruction; wrapped windows (start > end) with 16-bit
+      masked start/end and jump-over termination; reader forms (Uint8Array
+      image ≡ callback, reads past the image end return 0); label resolution
+      over a range (symbol table inverted once, sub-window, labels-off →
+      hex16); and three round-trip sanity programs (main + flow control,
+      CB/ED incl. ports/RST/IM, DD/FD indexed + (IX+d)/(IY+d) + DD CB):
+      assemble → disasmRange tiling → number-format normalization
+      (`NNh` → `0xNN`, the phase-1 note — tokens.ts accepts no `h` suffix) →
+      re-assemble → identical bytes, with hand-computed encodings asserted
+      against the golden-tested assembler. Delegated DD/FD ops (rendered
+      unprefixed by design) and raw-byte undefined renderings are excluded
+      from the byte-identical round-trip — not re-encodable; the exhaustive
+      corpus stays in M5.
+      *Phase-3 result:* first run: 5 failures — all wrong expectations (a
+      hand-written displacement byte `0xfc` where the self-loop needed
+      `-2 = 0xfe` — the golden-tested assembler confirmed `0xfe`; a
+      mid-instruction window expected from a misread byte layout, replaced
+      with one that actually straddles `end`; `LD HL,(nn)` expected without
+      its parentheses); fixed in the tests, no src changes — phase 3 was a
+      no-op, typecheck + 637 tests green.
 
 ### M4 — UI wiring (`src/main.ts`)
 - [ ] Load: prefill `#source` with a starter program (e.g. clear screen /
@@ -274,5 +312,9 @@ and the CPU flag behaviour. M3.1 (single-instruction disassembly) is done —
 implement → test → fix phases complete, 222 tests green with no src changes
 in the fix phase. M3.2 (label resolution) is done — all three phases
 complete: 75 new tests (624 total), the one first-run failure was a wrong
-expectation fixed in the test with no src changes. Next: **M3.3 (range
-API)**, then M4 (UI wiring). M4–M6 follow in order.
+expectation fixed in the test with no src changes. M3.3 (range API) is done —
+all three phases complete: `disasmRange()` implemented, 13 new tests
+(637 total) covering window semantics, reader forms, label resolution and
+the round-trip sanity pass; the five first-run failures were all wrong
+expectations fixed in the tests, no src changes. Next: **M4 (UI wiring)**,
+then M5–M6 in order.

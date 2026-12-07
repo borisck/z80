@@ -11,7 +11,7 @@
 //     DD/FD composition rules (INDEXED_16BIT / indexedHasDisp / DD CB).
 // Later M3 substeps accumulate their suites in this same file.
 import { describe, it, expect } from 'vitest';
-import { disasmOne, type Read8 } from '../src/disasm';
+import { disasmOne, disasmRange, type Read8 } from '../src/disasm';
 import { assemble } from '../src/asm/assembler';
 
 /** Programs are decoded here, away from the zero page (same as helpers.ORG). */
@@ -772,5 +772,341 @@ describe('disasm — label resolution over assembled programs', () => {
     // The walk consumes exactly the program: every len lines up with the
     // instruction boundaries the assembler produced.
     expect(addr).toBe(r.origin + r.bytes.length);
+  });
+});
+
+// =============================================================================
+// M3.3 phase 2 — range API for the memory pane
+// =============================================================================
+//
+// Expectations are written from the spec (the range semantics documented in
+// src/disasm.ts's module header), never by snapshotting the implementation:
+//   - coverage: disasmRange(read, start, end) covers the half-open window
+//     [start, end), 16-bit masked — a wrapped window (start > end) works too;
+//     every instruction that STARTS inside the window is included whole, even
+//     when its bytes run past `end` (the reader fetches them; an image is
+//     zero-filled beyond its end), so no entry is ever cut mid-instruction;
+//   - start === end yields the empty array;
+//   - readers: a callback or a plain Uint8Array image, both 16-bit indexed;
+//   - labels: the symbol table is inverted once per range, and resolution
+//     behaves exactly as in disasmOne() (M3.2 rules);
+//   - round-trip: assemble → disasmRange → re-assemble → identical bytes,
+//     with the number-format normalization the phase-1 note calls for (the
+//     disassembler renders `05h`/`8000h`; tokens.ts accepts only
+//     decimal/0x/0b, so `NNh` → `0xNN` before re-assembling). Delegated
+//     DD/FD ops (which render unprefixed by design) and raw-byte undefined
+//     renderings are excluded from the byte-identical round-trip — they are
+//     not re-encodable, and the exhaustive corpus stays in M5.
+
+describe('disasmRange — window semantics', () => {
+  // Program 1 reused below: ld hl / ld (hl),a / add hl,bc / ld de / djnz /
+  // jr nz / call / jp z / ret / nop — encodings hand-computed in the
+  // round-trip suite; here only the byte layout matters.
+  const prog = [
+    0x21, 0x34, 0x12, // 0x8000 LD HL,1234h   (3)
+    0x77,             // 0x8003 LD (HL),A     (1)
+    0x09,             // 0x8004 ADD HL,BC     (1)
+    0x11, 0x00, 0x80, // 0x8005 LD DE,8000h   (3)
+    0x10, 0xfe,       // 0x8008 DJNZ 8008h    (2, d = -2)
+    0x20, 0xf4,       // 0x800a JR NZ,8000h   (2)
+    0xcd, 0x00, 0x80, // 0x800c CALL 8000h    (3)
+    0xca, 0x08, 0x80, // 0x800f JP Z,8008h    (3)
+    0xc9,             // 0x8012 RET           (1)
+    0x00,             // 0x8013 NOP           (1)
+  ];
+  const read = programReader(prog, ORG);
+
+  it('start === end yields the empty array', () => {
+    expect(disasmRange(read, ORG, ORG)).toEqual([]);
+    expect(disasmRange(read, 0x0000, 0x0000)).toEqual([]);
+  });
+
+  it('a window covering the whole program tiles it exactly', () => {
+    const entries = disasmRange(read, ORG, ORG + prog.length);
+    let addr = ORG;
+    for (const e of entries) {
+      expect(e.addr).toBe(addr);
+      addr = (addr + e.len) & 0xffff;
+    }
+    expect(addr).toBe(ORG + prog.length);
+    // Every entry agrees with disasmOne() at its address (same core, wired
+    // through the range loop).
+    for (const e of entries) {
+      expect(disasmOne(read, e.addr)).toEqual({ text: e.text, len: e.len });
+    }
+    expect(entries.map((e) => e.text)).toEqual([
+      'LD HL,1234h', 'LD (HL),A', 'ADD HL,BC', 'LD DE,8000h',
+      'DJNZ 8008h', 'JR NZ,8000h', 'CALL 8000h', 'JP Z,8008h',
+      'RET', 'NOP',
+    ]);
+  });
+
+  it('a sub-window includes only instructions starting inside it', () => {
+    // [0x8004, 0x800a): ADD HL,BC / LD DE,8000h / DJNZ 8008h — the JR at
+    // 0x800a starts AT `end`, so it is outside the half-open window.
+    const entries = disasmRange(read, 0x8004, 0x800a);
+    expect(entries).toEqual([
+      { addr: 0x8004, text: 'ADD HL,BC', len: 1 },
+      { addr: 0x8005, text: 'LD DE,8000h', len: 3 },
+      { addr: 0x8008, text: 'DJNZ 8008h', len: 2 },
+    ]);
+  });
+
+  it('an instruction straddling end is included whole, once', () => {
+    // [0x8000, 0x8002) cuts the 3-byte LD HL,1234h: the entry keeps its full
+    // len (bytes past `end` are fetched), and the LD (HL),A at 0x8003 is not
+    // decoded (it starts outside the window).
+    expect(disasmRange(read, 0x8000, 0x8002)).toEqual([
+      { addr: 0x8000, text: 'LD HL,1234h', len: 3 },
+    ]);
+    // Same for a window starting mid-instruction (0x8006 is the high byte of
+    // LD DE,8000h — it decodes as whatever the bytes there spell: 0x00 = NOP,
+    // 0x80 = ADD A,B), and the straddle rule applies at the far end.
+    expect(disasmRange(read, 0x8006, 0x800b)).toEqual([
+      { addr: 0x8006, text: 'NOP', len: 1 },
+      { addr: 0x8007, text: 'ADD A,B', len: 1 },
+      { addr: 0x8008, text: 'DJNZ 8008h', len: 2 },
+      { addr: 0x800a, text: 'JR NZ,8000h', len: 2 }, // runs to 0x800c, past end
+    ]);
+  });
+
+  it('a wrapped window (start > end) covers the 16-bit circle', () => {
+    // LD HL,1234h laid out across the wrap: 0xffff:21, 0x0000:34, 0x0001:12,
+    // then NOPs at 0x0002/0x0003.
+    const wrap = mapReader([
+      [0xffff, 0x21], [0x0000, 0x34], [0x0001, 0x12],
+      [0x0002, 0x00], [0x0003, 0x00],
+    ]);
+    // [0xffff, 0x0003) = 4 bytes: the 3-byte instruction (straddling the
+    // wrap) then one NOP.
+    expect(disasmRange(wrap, 0xffff, 0x0003)).toEqual([
+      { addr: 0xffff, text: 'LD HL,1234h', len: 3 },
+      { addr: 0x0002, text: 'NOP', len: 1 },
+    ]);
+    // A size-1 window on a 3-byte instruction: the entry is included whole and
+    // the consumed counter bounds the loop — no decoding past 0x0001.
+    expect(disasmRange(wrap, 0xffff, 0x0000)).toEqual([
+      { addr: 0xffff, text: 'LD HL,1234h', len: 3 },
+    ]);
+  });
+
+  it('start/end are masked to 16 bits', () => {
+    const a = disasmRange(read, ORG, ORG + 4);
+    const b = disasmRange(read, 0x18000, 0x18004); // same addresses, masked
+    expect(b).toEqual(a);
+  });
+});
+
+describe('disasmRange — reader forms', () => {
+  // The M3.3 contract: a callback (16-bit wrapped) or a plain Uint8Array image
+  // (16-bit indexed, reads past its end return 0).
+  const prog = [0x21, 0x34, 0x12, 0x77, 0x09, 0x00]; // LD HL / LD (HL),A / ADD / NOP
+  const fromMap = programReader(prog, ORG);
+
+  it('a Uint8Array image decodes identically to a callback reader', () => {
+    const img = new Uint8Array(0x10000);
+    img.set(prog, ORG);
+    expect(disasmRange(img, ORG, ORG + prog.length))
+      .toEqual(disasmRange(fromMap, ORG, ORG + prog.length));
+  });
+
+  it('reads past the end of an image return 0', () => {
+    // A truncated LD HL,nn (image holds only the opcode + low byte): the
+    // missing high byte reads as 0x00, so the instruction decodes whole.
+    const img = Uint8Array.from([0x21, 0x34]);
+    expect(disasmRange(img, 0, 1)).toEqual([
+      { addr: 0, text: 'LD HL,0034h', len: 3 },
+    ]);
+  });
+});
+
+describe('disasmRange — label resolution over a range', () => {
+  // The symbol table is inverted once for the whole window; resolution follows
+  // the M3.2 rules exactly (known target → name, unknown → hex16, imm8/ports/
+  // RST never resolve).
+  const source = [
+    'buf     equ 0x1234',
+    'start:  ld hl,(buf)',
+    '        jp start',
+    '        jr nz,loop',
+    '        ld (buf),a',
+    'loop:   djnz loop',
+    '        out (0x34),a',
+    '        nop',
+  ].join('\n');
+  const r = assemble(source, { origin: ORG });
+  expect(r.errors).toEqual([]);
+  // Addresses: ld hl,(buf) 0x8000 (3) / jp start 0x8003 (3) / jr nz,loop
+  // 0x8006 (2, d = 0x800b-0x8008 = 3) / ld (buf),a 0x8008 (3) / djnz loop
+  // 0x800b (2, d = -2) / out (0x34),a 0x800d (2) / nop 0x800f (1).
+  expect(r.bytes).toEqual([
+    0x2a, 0x34, 0x12, 0xc3, 0x00, 0x80, 0x20, 0x03,
+    0x32, 0x34, 0x12, 0x10, 0xfe, 0xd3, 0x34, 0x00,
+  ]);
+  const read = programReader(r.bytes, r.origin);
+
+  it('labels resolve across the whole window', () => {
+    const entries = disasmRange(read, r.origin, r.origin + r.bytes.length, r.labels);
+    expect(entries.map((e) => e.text)).toEqual([
+      'LD HL,(buf)', 'JP start', 'JR NZ,loop', 'LD (buf),A',
+      'DJNZ loop', 'OUT (34h),A', 'NOP',
+    ]);
+  });
+
+  it('a sub-window resolves the same way; unknown targets stay hex', () => {
+    const entries = disasmRange(read, 0x8006, 0x800b, r.labels);
+    expect(entries).toEqual([
+      { addr: 0x8006, text: 'JR NZ,loop', len: 2 },
+      { addr: 0x8008, text: 'LD (buf),A', len: 3 },
+    ]);
+    // Same bytes, no symbol table: pure hex16 (the (nn) form keeps its
+    // parentheses; 0x1234 has no name when labels are off).
+    expect(disasmRange(read, 0x8000, 0x8003)).toEqual([
+      { addr: 0x8000, text: 'LD HL,(1234h)', len: 3 },
+    ]);
+  });
+});
+
+describe('disasmRange — round-trip: assemble → disasm → re-assemble', () => {
+  // The quick sanity pass the PLAN asks for: over a set of assembled programs,
+  // disasmRange tiles the program, every entry agrees with disasmOne(), and
+  // the disassembled text — after number-format normalization (`05h` → `0x05`,
+  // the M3.3 phase-1 note: tokens.ts accepts only decimal/0x/0b) — re-assembles
+  // to identical bytes. Excluded by design: delegated DD/FD ops (rendered
+  // unprefixed, so the prefix byte is not recoverable) and raw-byte undefined
+  // renderings (not re-encodable); the exhaustive corpus stays in M5.
+
+  /**
+   * One round trip: assemble `source` (expecting the hand-computed
+   * `expectedBytes`), walk disasmRange over the whole program, re-assemble the
+   * normalized text at the same origin, and require identical bytes.
+   */
+  function roundTrip(source: string, expectedBytes: number[]): void {
+    const r = assemble(source, { origin: ORG });
+    expect(r.errors).toEqual([]);
+    expect(r.bytes).toEqual(expectedBytes);
+
+    const read = programReader(r.bytes, r.origin);
+    const entries = disasmRange(read, r.origin, r.origin + r.bytes.length);
+
+    // Tiling: the entries cover the program exactly, and each agrees with
+    // disasmOne() at its address.
+    let addr = r.origin;
+    for (const e of entries) {
+      expect(e.addr).toBe(addr);
+      expect(disasmOne(read, e.addr)).toEqual({ text: e.text, len: e.len });
+      addr = (addr + e.len) & 0xffff;
+    }
+    expect(addr).toBe(r.origin + r.bytes.length);
+
+    // Re-assemble the normalized text at the same origin: identical bytes.
+    const text = entries
+      .map((e) => e.text.replace(/([0-9a-f]+)h\b/g, (_m, d: string) => `0x${d}`))
+      .join('\n');
+    const r2 = assemble(text, { origin: r.origin });
+    expect(r2.errors).toEqual([]);
+    expect(r2.bytes).toEqual(r.bytes);
+  }
+
+  it('main table + flow control (labels, jr/djnz, (nn) forms)', () => {
+    // Hand-computed: djnz at 0x8008 → d = 0x8008-0x800a = -2 = 0xfe;
+    // jr nz at 0x800a → d = 0x8000-0x800c = -12 = 0xf4.
+    roundTrip(
+      [
+        'start:  ld hl,0x1234', // 21 34 12   @0x8000
+        '        ld (hl),a',    // 77         @0x8003
+        '        add hl,bc',    // 09         @0x8004
+        '        ld de,0x8000', // 11 00 80   @0x8005
+        'loop:   djnz loop',    // 10 fe      @0x8008
+        '        jr nz,start',  // 20 f4      @0x800a
+        '        call start',   // cd 00 80   @0x800c
+        '        jp z,loop',    // ca 08 80   @0x800f
+        '        ret',          // c9         @0x8012
+        '        nop',          // 00         @0x8013
+      ].join('\n'),
+      [
+        0x21, 0x34, 0x12, 0x77, 0x09, 0x11, 0x00, 0x80,
+        0x10, 0xfe, 0x20, 0xf4, 0xcd, 0x00, 0x80, 0xca,
+        0x08, 0x80, 0xc9, 0x00,
+      ],
+    );
+  });
+
+  it('CB shifts/bit ops + ED block/transfer/port instructions', () => {
+    // Hand-computed: bit 3,(hl) = cb 40|3*8|6 = cb 5e; set 7,a = cb c0|7*8|7
+    // = cb ff; sbc hl,sp = ed 42+3*10 = ed 72; ld (0x1234),bc = ed 43 34 12;
+    // ld bc,(0x4000) = ed 4b 00 40; rst 0x10 = c7|0x10 = d7.
+    roundTrip(
+      [
+        '        ld b,0x05',      // 06 05        @0x8000
+        '        rlc b',          // cb 00        @0x8002
+        '        bit 3,(hl)',     // cb 5e        @0x8004
+        '        set 7,a',        // cb ff        @0x8006
+        '        add a,b',        // 80           @0x8008
+        '        cp (hl)',        // be           @0x8009
+        '        in b,(c)',       // ed 40        @0x800a
+        '        out (c),b',      // ed 41        @0x800c
+        '        sbc hl,sp',      // ed 72        @0x800e
+        '        adc hl,bc',      // ed 4a        @0x8010
+        '        ld (0x1234),bc', // ed 43 34 12  @0x8012
+        '        ld bc,(0x4000)', // ed 4b 00 40  @0x8016
+        '        im 1',           // ed 56        @0x801a
+        '        ldir',           // ed b0        @0x801c
+        '        neg',            // ed 44        @0x801e
+        '        out (0x34),a',   // d3 34        @0x8020
+        '        in a,(0x00)',    // db 00        @0x8022
+        '        rst 0x10',       // d7           @0x8024
+        '        halt',           // 76           @0x8025
+      ].join('\n'),
+      [
+        0x06, 0x05, 0xcb, 0x00, 0xcb, 0x5e, 0xcb, 0xff,
+        0x80, 0xbe, 0xed, 0x40, 0xed, 0x41, 0xed, 0x72,
+        0xed, 0x4a, 0xed, 0x43, 0x34, 0x12, 0xed, 0x4b,
+        0x00, 0x40, 0xed, 0x56, 0xed, 0xb0, 0xed, 0x44,
+        0xd3, 0x34, 0xdb, 0x00, 0xd7, 0x76,
+      ],
+    );
+  });
+
+  it('DD/FD indexed forms, (IX+d)/(IY+d) slots and DD CB ops', () => {
+    // Hand-computed: dec (iy-0x01) = fd 35 ff; ld a,(ix-0x0a) = dd 7e f6;
+    // bit 0,(ix-0x03) = dd cb fd 46 (displacement before the op byte);
+    // rlc (ix+0x46) = dd cb 46 06 (register field ignored → code 6).
+    roundTrip(
+      [
+        '        ld ix,0x1234',      // dd 21 34 12   @0x8000
+        '        ld (0x4000),ix',    // dd 22 00 40   @0x8004
+        '        ld iy,(0x4000)',    // fd 2a 00 40   @0x8008
+        '        add ix,bc',         // dd 09         @0x800c
+        '        add iy,iy',         // fd 29         @0x800e
+        '        inc ix',            // dd 23         @0x8010
+        '        dec iy',            // fd 2b         @0x8012
+        '        pop ix',            // dd e1         @0x8014
+        '        push iy',           // fd e5         @0x8016
+        '        ex (sp),ix',        // dd e3         @0x8018
+        '        ld sp,iy',          // fd f9         @0x801a
+        '        inc (ix+0x05)',     // dd 34 05      @0x801c
+        '        dec (iy-0x01)',     // fd 35 ff      @0x801f
+        '        ld (ix+0x01),0x05', // dd 36 01 05   @0x8022
+        '        ld b,(ix+0x00)',    // dd 46 00      @0x8026
+        '        ld a,(ix-0x0a)',    // dd 7e f6      @0x8029
+        '        ld (iy-0x02),a',    // fd 77 fe      @0x802c
+        '        add a,(iy+0x02)',   // fd 86 02      @0x802f
+        '        bit 0,(ix-0x03)',   // dd cb fd 46   @0x8032
+        '        set 7,(iy+0x04)',   // fd cb 04 fe   @0x8036
+        '        rlc (ix+0x46)',     // dd cb 46 06   @0x803a
+        '        nop',               // 00            @0x803e
+      ].join('\n'),
+      [
+        0xdd, 0x21, 0x34, 0x12, 0xdd, 0x22, 0x00, 0x40,
+        0xfd, 0x2a, 0x00, 0x40, 0xdd, 0x09, 0xfd, 0x29,
+        0xdd, 0x23, 0xfd, 0x2b, 0xdd, 0xe1, 0xfd, 0xe5,
+        0xdd, 0xe3, 0xfd, 0xf9, 0xdd, 0x34, 0x05, 0xfd,
+        0x35, 0xff, 0xdd, 0x36, 0x01, 0x05, 0xdd, 0x46,
+        0x00, 0xdd, 0x7e, 0xf6, 0xfd, 0x77, 0xfe, 0xfd,
+        0x86, 0x02, 0xdd, 0xcb, 0xfd, 0x46, 0xfd, 0xcb,
+        0x04, 0xfe, 0xdd, 0xcb, 0x46, 0x06, 0x00,
+      ],
+    );
   });
 });
