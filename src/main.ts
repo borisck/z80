@@ -1,4 +1,4 @@
-// UI wiring — PLAN.md M4 (substeps A + B) + M6 polish.
+// UI wiring — PLAN.md M4 (substeps A + B) + M6 polish + M8 source highlight.
 //
 // Boots the debugger: restores the last source from localStorage (or the first
 // built-in example), assembles it, loads the image at its origin, parks PC
@@ -23,6 +23,18 @@
 // dropdown loads programs from the built-in example library (src/examples.ts);
 // and I/O port CONSOLE_PORT is mapped to the Console pane, so example programs
 // can "print" via OUT.
+//
+// M8: the source pane highlights the line the PC points at — the next
+// instruction to execute, the same semantics as the memory pane's .pc row. A
+// textarea cannot show per-line styling, so a transparent <pre> backdrop sits
+// under it (identical metrics, one shared CSS rule) and tints the current
+// line with the memory pane's --pc green. The PC→line mapping is the
+// assembler's new lineMap (statement-start address → 1-based source line),
+// binary-searched in lineForPc(); the highlight follows PC with a minimal
+// scroll only when the *line* changes, and the backdrop mirrors the
+// textarea's scroll. Editing keeps the overlay aligned (re-rendered on
+// input); the map is stale until the next Assemble — same staleness as the
+// memory pane.
 //
 // Design rules (PLAN): the UI stays dumb — no state lives in the DOM; every
 // pane renders from CPU state + the last assemble result through renderAll().
@@ -52,6 +64,7 @@ function req<T extends HTMLElement>(selector: string): T {
 }
 
 const sourceEl = req<HTMLTextAreaElement>('#source');
+const sourceHlEl = req<HTMLElement>('#source-hl');
 const asmOutEl = req<HTMLElement>('#asm-out');
 const registersEl = req<HTMLTableElement>('#registers');
 const flagsEl = req<HTMLElement>('#flags');
@@ -75,6 +88,16 @@ let labels: Map<string, number> = new Map();
 let origin = DEFAULT_ORIGIN;
 /** Length of the loaded program in bytes (the disasm sweep range). */
 let progLen = 0;
+/** Assembler line map (M8): statement-start address → 1-based source line of
+ *  the loaded image, plus its keys sorted for the binary search in lineForPc().
+ *  Updated on every successful load. Stale while the source is being edited —
+ *  the highlight then still refers to the last *loaded* image until the next
+ *  Assemble, the same staleness the memory pane has. */
+let lineMap: Map<number, number> = new Map();
+let lineMapKeys: number[] = [];
+/** The source line (1-based) the backdrop currently highlights, or null.
+ *  Drives the follow-PC scroll: only a *change* of line scrolls (M8). */
+let lastHlLine: number | null = null;
 /** Addresses of executed bytes (rendered via .executed); cleared on load.
  *  Marked as instructions execute — see markExecuted(). */
 const executed = new Set<number>();
@@ -224,11 +247,92 @@ function renderMemory(): void {
   lastCenterRow = pcRow;
 }
 
+// ---- source backdrop (M8) ---------------------------------------------------------
+
+/**
+ * Source line (1-based) the PC points at — the next instruction to execute,
+ * the same semantics as the memory pane's `.pc` row — or null when the PC is
+ * outside `[origin, origin + progLen)` (halted past the end, or before the
+ * first byte-owning statement inside an ORG gap with nothing before it).
+ *
+ * Simplification (documented per PLAN M8): a pc inside a gap *after* the last
+ * statement highlights the preceding statement — the largest key ≤ pc; fine
+ * at this scale, upgrade to addr+len ranges if it ever misleads.
+ */
+function lineForPc(pc: number): number | null {
+  if (pc < origin || pc >= origin + progLen) return null;
+  let lo = 0, hi = lineMapKeys.length - 1, found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineMapKeys[mid]! <= pc) { found = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return found < 0 ? null : lineMap.get(lineMapKeys[found]!) ?? null;
+}
+
+/** The #source-hl backdrop markup: the current source text, HTML-escaped,
+ *  with the target line (1-based) wrapped in `<span class="cur-line">`.
+ *  Values are machine-generated apart from the source text, which is escaped
+ *  per convention; the span is added after escaping so it stays markup. */
+function sourceHighlightHtml(text: string, line: number | null): string {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const esc = escapeHtml(lines[i]!);
+    lines[i] = line === i + 1 ? `<span class="cur-line">${esc}</span>` : esc;
+  }
+  return lines.join('\n');
+}
+
+/** Scroll the textarea just enough that the highlighted line is fully visible
+ *  — the smallest delta up or down, no scroll when it already is. Geometry
+ *  comes from the backdrop span: same metrics as the textarea by construction
+ *  (shared CSS rule), and offsetTop is layout-based, so the pre's own
+ *  (mirrored) scroll does not distort it. */
+function ensureLineVisible(): void {
+  const span = sourceHlEl.querySelector<HTMLElement>('.cur-line');
+  if (!span) return;
+  const lineTop = span.offsetTop;
+  const lineBottom = lineTop + span.offsetHeight;
+  const viewTop = sourceEl.scrollTop;
+  const viewBottom = viewTop + sourceEl.clientHeight;
+  let top = viewTop;
+  if (lineTop < viewTop) top = lineTop;
+  else if (lineBottom > viewBottom) top = lineBottom - sourceEl.clientHeight;
+  if (top !== viewTop) sourceEl.scrollTop = top;
+}
+
+/** Mirror the textarea's scroll onto the backdrop. The backdrop's
+ *  overflow: hidden still accepts programmatic scrolling. Called on user
+ *  scroll (via the listener) AND synchronously after every backdrop render, so
+ *  the follow-PC auto-scroll is aligned immediately — relying on the async
+ *  scroll event alone would leave the tint a frame behind the text. */
+function syncSourceScroll(): void {
+  sourceHlEl.scrollTop = sourceEl.scrollTop;
+  sourceHlEl.scrollLeft = sourceEl.scrollLeft;
+}
+
+/** Rebuild the backdrop: the source text with the PC's line tinted. Called
+ *  from renderAll() and on source input. When the highlighted *line changes*
+ *  (the PC moved to another statement), scroll minimally so the line is
+ *  visible — mirrors "memory window follows PC" (M6). Same line → no scroll,
+ *  so the user's position is kept otherwise (and typing never yanks it). */
+function renderSourceHl(): void {
+  const line = lineForPc(cpu.pc);
+  const changed = line !== lastHlLine;
+  lastHlLine = line;
+  sourceHlEl.innerHTML = sourceHighlightHtml(sourceEl.value, line);
+  // Mirror the textarea's trailing-caret-line quirk (see the .tail CSS rule).
+  sourceHlEl.classList.toggle('tail', sourceEl.value.endsWith('\n'));
+  if (changed && line !== null) ensureLineVisible();
+  syncSourceScroll();
+}
+
 function renderAll(): void {
   renderRegisters();
   renderFlags();
   renderMisc();
   renderMemory();
+  renderSourceHl();
 }
 
 // ---- load pipeline ----------------------------------------------------------------
@@ -267,6 +371,8 @@ function loadProgram(): void {
   origin = result.origin;
   progLen = result.bytes.length;
   labels = result.labels;
+  lineMap = result.lineMap;
+  lineMapKeys = [...result.lineMap.keys()].sort((a, b) => a - b);
   cpu.pc = origin;
   executed.clear();
   tStates = 0;
@@ -378,9 +484,15 @@ function saveSource(): void {
 // localStorage); the boot path below restores it on the next visit.
 let saveTimer: number | undefined;
 sourceEl.addEventListener('input', () => {
+  renderSourceHl(); // keep the backdrop aligned with the text (M8)
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(saveSource, 250);
 });
+
+// Scroll sync (M8): mirror the textarea's scroll onto the backdrop for user
+// scrolls. Programmatic scrolls (the follow-PC auto-scroll) are synced
+// synchronously inside renderSourceHl(), so the tint is never a frame behind.
+sourceEl.addEventListener('scroll', syncSourceScroll);
 
 // Example library dropdown: placeholder + one option per built-in example.
 // Picking one replaces the source, persists it, and loads it immediately.

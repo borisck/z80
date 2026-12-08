@@ -48,11 +48,33 @@
     margin: 0; padding: 8px 12px; font-size: 12px; text-transform: uppercase;
     letter-spacing: 1px; color: var(--dim); border-bottom: 1px solid var(--line);
   }
-  textarea#source {
-    flex: 1; min-height: 220px; resize: none; border: 0; outline: 0;
-    background: var(--panel); color: var(--fg); padding: 10px 12px;
+  /* Source backdrop (M8): a textarea cannot show per-line styling, so a
+     transparent <pre> sits under it with identical metrics and carries the
+     .cur-line tint (the memory pane's --pc green — one visual language).
+     The shared rule keeps the two layers aligned; the textarea stays on top
+     and keeps all the editing wiring (caret, selection, tab, undo). */
+  #source, #source-hl {
+    margin: 0; padding: 10px 12px;
     font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
     tab-size: 4; white-space: pre;
+  }
+  #source-wrap { position: relative; flex: 1; min-height: 220px; }
+  #source-hl {
+    position: absolute; inset: 0; overflow: hidden; pointer-events: none;
+    background: transparent; color: var(--fg);
+  }
+  #source-hl .cur-line { background: var(--pc); }
+  /* The textarea reserves its trailing caret line; a <pre> gives the final
+     empty line (after a trailing \n) no line box, so its scrollHeight runs one
+     line short and the mirrored scroll clamps ~20px before the textarea's.
+     A zero-width-space ::after — only when the value ends in \n — supplies
+     exactly that missing line box. Pseudo-content stays out of textContent,
+     so the "backdrop text ≡ textarea text" guarantee is untouched. */
+  #source-hl.tail::after { content: '\200b'; }
+  textarea#source {
+    position: absolute; inset: 0;
+    resize: none; border: 0; outline: 0;
+    background: transparent; color: var(--fg);
   }
   #asm-out {
     border-top: 1px solid var(--line); padding: 6px 12px; max-height: 130px;
@@ -136,7 +158,10 @@
 <main>
   <section id="src-pane">
     <h2>Assembly Source</h2>
-    <textarea id="source" spellcheck="false"></textarea>
+    <div id="source-wrap">
+      <pre id="source-hl" aria-hidden="true"></pre>
+      <textarea id="source" wrap="off" spellcheck="false"></textarea>
+    </div>
     <div id="asm-out"></div>
     <div id="console-box">
       <div class="head">Console — OUT to port 0001h prints here</div>

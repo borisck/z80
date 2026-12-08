@@ -16,7 +16,7 @@
 //   pass 2: re-evaluate expressions against the completed symbol table and
 //           emit bytes at the addresses pass 1 computed.
 //
-// Output: { bytes, origin, errors, labels }. Errors carry 1-based line/col
+// Output: { bytes, origin, errors, labels, lineMap }. Errors carry 1-based line/col
 // for the #asm-out pane. When errors is non-empty the byte output is
 // best-effort (unencodable statements leave zero holes) and callers should
 // not load it into the CPU.
@@ -62,6 +62,13 @@ export interface AssembleResult {
   errors: AsmError[];
   /** Labels and EQU symbols → addresses/values (for the disassembler, M3). */
   labels: Map<string, number>;
+  /** Statement-start address → 1-based source line, for statements that own
+   *  at least one byte (instructions, DB/DW/DL, DS). Built in pass 1 from
+   *  addrAt/lenAt/s.line; keys are unique (two byte-owning statements can
+   *  never share a start address). Label-only lines, EQU/ORG, broken lines
+   *  and operand-parse failures own no bytes and get no key. Built even when
+   *  errors exist — a failed assemble never loads, so the map stays partial. */
+  lineMap: Map<number, number>;
 }
 
 export const DEFAULT_ORIGIN = 0x8000;
@@ -1195,6 +1202,18 @@ export function assemble(source: string, opts: AssembleOptions = {}): AssembleRe
     pc += lenAt[i]!;
   }
 
+  // Line map (M8 substep A): statement-start address → 1-based source line,
+  // for every statement that owns at least one byte. Built from pass 1's
+  // addrAt/lenAt alongside s.line — equivalent to recording inside the loop,
+  // which its many `continue` paths would fragment. Byte-owning statements
+  // never share a start address (pc only advances, ORG only moves forward),
+  // so the keys are unique. ORG/EQU/label-only/broken/parse-failed lines own
+  // no bytes and contribute no key.
+  const lineMap = new Map<number, number>();
+  for (let i = 0; i < stmts.length; i++) {
+    if (lenAt[i]! > 0) lineMap.set(addrAt[i]!, stmts[i]!.line);
+  }
+
   // Flat byte array; zero-fill covers ORG gaps and unencodable holes.
   let maxAddr = origin - 1;
   for (let i = 0; i < stmts.length; i++) {
@@ -1260,5 +1279,5 @@ export function assemble(source: string, opts: AssembleOptions = {}): AssembleRe
     for (let k = 0; k < out.length; k++) put(addr + k, out[k]!);
   }
 
-  return { bytes, origin, errors, labels };
+  return { bytes, origin, errors, labels, lineMap };
 }

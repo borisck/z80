@@ -413,3 +413,91 @@ describe('assembler — case handling', () => {
     expect(r.labels.has('mylabel')).toBe(false);
   });
 });
+
+// M8 substep A: the line map the source-pane highlight (M8 substep B) maps
+// PCs onto. Expectations come from the directive semantics — which statements
+// own bytes and where pass 1 lays them out — not from the implementation.
+describe('assembler — line map (M8)', () => {
+  /** Assemble at origin 0 and require a clean run; returns the result. */
+  function ok(source: string): AssembleResult {
+    const r = assemble(source, { origin: 0 });
+    expect(r.errors, `unexpected errors for ${JSON.stringify(source)}`).toEqual([]);
+    return r;
+  }
+
+  /** Map entries sorted by address, for stable whole-map assertions. */
+  const sorted = (m: Map<number, number>): Array<[number, number]> =>
+    [...m.entries()].sort((a, b) => a[0] - b[0]);
+
+  it('keys are absolute addresses honouring the origin', () => {
+    const r = assemble('nop'); // default origin 0x8000
+    expect(sorted(r.lineMap)).toEqual([[DEFAULT_ORIGIN, 1]]);
+  });
+
+  it('every byte-owning statement maps to its own line', () => {
+    const r = ok([
+      '; comment',             // 1 — comments own nothing
+      'start:',                // 2 — label-only line
+      '        nop',           // 3 — 1 byte  at 0
+      'msg:    db 1, 2',       // 4 — 2 bytes at 1
+      '        dw 0x1234',     // 5 — 2 bytes at 3
+      '        dl 0x12345678', // 6 — 4 bytes at 5
+      'n EQU 2',               // 7 — EQU owns no bytes
+      '        ds n',          // 8 — 2 bytes at 9
+      '        halt',          // 9 — 1 byte  at 11
+    ].join('\n'));
+    expect(sorted(r.lineMap)).toEqual([[0, 3], [1, 4], [3, 5], [5, 6], [9, 8], [11, 9]]);
+  });
+
+  it('gives no key to zero-length statements (ORG, label-only, DS 0)', () => {
+    const r = ok([
+      '        org 0x10',   // 1 — ORG owns no bytes
+      'start:',             // 2 — label-only line
+      '        nop',        // 3 — 1 byte at 0x10
+      '        ds 0',       // 4 — zero-length DS owns nothing
+      '        halt',       // 5 — 1 byte at 0x11
+    ].join('\n'));
+    expect(sorted(r.lineMap)).toEqual([[0x10, 3], [0x11, 5]]);
+  });
+
+  it('an ORG gap produces no keys inside the gap', () => {
+    const r = ok([
+      '        org 0',     // 1
+      '        nop',       // 2 — at 0
+      '        org 0x20',  // 3 — gap 1..0x1f
+      '        halt',      // 4 — at 0x20
+    ].join('\n'));
+    expect(sorted(r.lineMap)).toEqual([[0, 2], [0x20, 4]]);
+    expect(r.lineMap.has(0x10)).toBe(false); // nothing inside the gap
+  });
+
+  it('forward references do not shift the map', () => {
+    const r = ok([
+      '        jp target',  // 1 — 3 bytes at 0
+      'target: nop',        // 2 — at 3
+    ].join('\n'));
+    expect(sorted(r.lineMap)).toEqual([[0, 1], [3, 2]]);
+    expect(r.labels.get('target')).toBe(3);
+  });
+
+  it('error programs still return a partial, consistent map', () => {
+    // Unencodable statement: no bytes, no key; the next statement takes its
+    // address (pass 1 never advanced pc past the failure).
+    const r1 = fail('foobar\nnop');
+    expect(sorted(r1.lineMap)).toEqual([[0, 2]]);
+    // Pass-1-length hole: the failed statement keeps its pass-1 length, so it
+    // still owns (zero-filled) bytes and keeps its key.
+    const r2 = fail('ld a,256\nnop');
+    expect(sorted(r2.lineMap)).toEqual([[0, 1], [2, 2]]);
+    // A broken line owns nothing at all.
+    expect(sorted(fail('x: 5').lineMap)).toEqual([]);
+  });
+
+  it('keys are unique — one entry per byte-owning statement', () => {
+    // Two data statements and an instruction never collapse: the map size is
+    // the number of byte-owning statements, not the number of addresses.
+    const r = ok('db 1,2\ndb 3\ndw 4');
+    expect(r.lineMap.size).toBe(3);
+    expect(sorted(r.lineMap)).toEqual([[0, 1], [2, 2], [3, 3]]);
+  });
+});

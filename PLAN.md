@@ -138,7 +138,7 @@ pane, and follows PC as you step/run.
 
 ### Substep A — assembler line map (`src/asm/assembler.ts`)
 
-- [ ] **M8.1 — implement.** Add to `AssembleResult`:
+- [x] **M8.1 — implement.** Add to `AssembleResult`:
 
       ```ts
       /** Statement-start address → 1-based source line, for statements
@@ -154,18 +154,32 @@ pane, and follows PC as you step/run.
       Built even when errors exist (harmless; a failed assemble never loads).
       No encoding changes; `labels`/`bytes` output untouched. Exit:
       typecheck green.
-- [ ] **M8.2 — test.** `test/assembler.test.ts` additions, expectations from
+      *Result:* done — the map is built once after the pass-1 loop from
+      `addrAt`/`lenAt`/`s.line` (equivalent to recording inside the loop,
+      whose many `continue` paths would fragment it); byte-owning statements
+      never share a start address, so keys are unique. Interface, return
+      object and doc comment updated; no encoding changes. Typecheck green,
+      194 assembler tests green.
+- [x] **M8.2 — test.** `test/assembler.test.ts` additions, expectations from
       the directive semantics (not snapshots): a program with comments,
       label-only lines, `db`/`dw`/`dl`, `ds`, `equ`, `org` gap and forward
       refs — every byte-owning statement maps to its own line; no key for
       zero-length statements; keys unique; data directives map their start
       address; ORG gap produces no keys inside the gap. Error programs still
       return a (partial, consistent) map.
-- [ ] **M8.3 — fix.** Triage; re-run green.
+      *Result:* 7 tests in a dedicated `line map (M8)` block — origin-honouring
+      absolute keys, every byte-owning statement on its own line (comments /
+      label-only / EQU skipped; `db`/`dw`/`dl`/`ds` included), zero-length
+      statements get no key (`org`, label-only, `ds 0`), no keys inside an ORG
+      gap, forward refs don't shift the map, error programs return a partial
+      consistent map (unencodable → no key, pass-1-length holes keep theirs,
+      broken lines own nothing), keys unique. First run: all 7 green.
+- [x] **M8.3 — fix.** Triage; re-run green.
+      *Result:* no-op — first run green (201 assembler tests, 1870 total).
 
 ### Substep B — overlay highlight (`index.html`, `src/main.ts`)
 
-- [ ] **M8.4 — implement.** A textarea cannot show per-line styling, so use
+- [x] **M8.4 — implement.** A textarea cannot show per-line styling, so use
       the standard **backdrop overlay**:
 
       - HTML: wrap the textarea —
@@ -204,7 +218,18 @@ pane, and follows PC as you step/run.
         refers to the last *loaded* image until the next Assemble — same
         staleness as the memory pane, accepted and documented.
       Exit: typecheck + build green, all tests green.
-- [ ] **M8.5 — test (browser smoke, script outside the repo).** Checks:
+      *Result:* done — textarea wrapped in `#source-wrap` with a transparent
+      `<pre id="source-hl" aria-hidden="true">` beneath; one shared
+      `#source, #source-hl` metrics rule (font/padding/tab-size/white-space)
+      so the layers cannot drift; `.cur-line` tinted `var(--pc)` (the memory
+      pane's green); `wrap="off"`. `loadProgram()` stores `lineMap` + sorted
+      keys; `lineForPc()` binary-searches the largest key ≤ pc, null outside
+      `[origin, origin + progLen)`; gap-after-last-statement simplification
+      documented in code. Backdrop re-renders on source input and every
+      `renderAll()`; follow-PC minimal auto-scroll only when the *line*
+      changes; scroll mirrored via `syncSourceScroll()` (see M8.6). Stale-map
+      caveat documented next to the state. Typecheck + build + 1870 tests green.
+- [x] **M8.5 — test (browser smoke, script outside the repo).** Checks:
       after load, the first byte-owning line is highlighted (not line 1 when
       the program starts with comments); after Step, the highlight sits on
       the line of the instruction about to execute and matches the memory
@@ -214,7 +239,33 @@ pane, and follows PC as you step/run.
       horizontal scroll stays in sync; the line change auto-scrolls while a
       plain user scroll within the same line is preserved; the existing
       source-persistence/example-dropdown smoke checks still pass.
-- [ ] **M8.6 — fix.** Triage; re-run green.
+      *Result:* 30-check Playwright script (`/tmp/opencode/z80-m8-smoke/`,
+      outside the repo per convention) covering every item: first
+      byte-owning line on load (comments/org skipped), per-step highlight ↔
+      memory-pane cross-check via the `.cur` PC byte inside the `.pc` row
+      (the `.pc` class marks the 16-byte *row* containing the PC, so the
+      check derives the exact PC address from it), breakpoint line after
+      Run, no highlight past the end, typing alignment, horizontal +
+      vertical + bottom-of-document scroll sync, auto-scroll on line change
+      vs kept user scroll, and the M6 carry-overs (boot/prefill, dropdown,
+      localStorage persistence, example reselection).
+- [x] **M8.6 — fix.** Triage; re-run green.
+      *Result:* first run: 3 failures. Two were wrong smoke expectations —
+      the disassembly text is uppercase, and the step check conflated the PC
+      with the 16-byte row address (replaced by the `.cur`-byte cross-pane
+      check above). One was real, and triaging it exposed two genuine
+      overlay defects: (1) the backdrop only caught up with the textarea's
+      scroll through the async scroll event, leaving the tint a frame behind
+      during the follow-PC scroll — fixed by syncing synchronously in
+      `renderSourceHl()` via `syncSourceScroll()` (the listener remains for
+      user scrolls); (2) the textarea reserves its trailing caret line, so
+      its `scrollHeight` runs ~20 px taller than the `<pre>`'s for the same
+      text and the mirrored scroll clamped one line short near the bottom —
+      fixed with a conditional `#source-hl.tail::after` zero-width-space line
+      box when the value ends in `\n` (pseudo-content stays out of
+      `textContent`, so the text ≡ guarantee holds; scrollHeight parity
+      verified for 0/1/2 trailing newlines). Re-run green: 30/30 checks;
+      typecheck + build + 1870 tests green.
 
 **Acceptance:** while stepping any example, the source pane shows a green
 tinted line that tracks the memory pane's PC row instruction-for-instruction;
