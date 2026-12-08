@@ -146,9 +146,14 @@ function execMisc(cpu: Z80, op: number): number {
       return 19;
     }
     case 0xe9: cpu.pc = cpu.hl; return 4; // JP (HL)
-    case 0xf3: return 4; // DI  (no interrupt system modeled; timing only)
+    case 0xf3: // DI — maskable interrupts off; IFF2 cleared too
+      cpu.iff1 = false; cpu.iff2 = false;
+      return 4;
     case 0xf9: cpu.sp = cpu.hl; return 6; // LD SP,HL
-    case 0xfb: return 4; // EI  (no interrupt system modeled; timing only)
+    case 0xfb: // EI — enable after the next instruction: iff1/iff2 set now,
+      cpu.iff1 = true; cpu.iff2 = true;
+      cpu.eiDelay = 2; // step() decrements at the end of every instruction,
+      return 4;        // so exactly one instruction runs before INTs are accepted
   }
   const cc = (op >> 3) & 3;
   const parity = (op & 0x20) !== 0; // 0xE0-0xFF family: PO/PE/P/M

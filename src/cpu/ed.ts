@@ -5,8 +5,9 @@
 // main table. cpu.step() fetches the 0xED byte; execEd() fetches the opcode.
 //
 // T-states: commonly published tables. Simplifications (documented per case):
-// - No interrupt system is modeled: IM only sets `im`; RETN/RETI behave like
-//   plain RET (no IFF flip-flops); LD A,I / LD A,R set PV to mirror Z.
+// - Interrupt system (M10.1): IM sets `im`; RETN/RETI copy IFF2 to IFF1;
+//   LD A,I / LD A,R put IFF2 in PV. The acknowledge sequences themselves live
+//   in cpu.ts (step() samples the INT/NMI lines at instruction boundaries).
 // - Block-instruction flags: P/V = (counter != 0) after decrement; N reset,
 //   all other flags preserved (undocumented X/Y effects of LDI/INx/OUTx are
 //   not modeled). Repeated forms cost 21 T per iteration except the last
@@ -132,22 +133,27 @@ export function execEd(cpu: Z80): number {
     }
     // --- NEG / RETN / RETI / IM ---
     case 0x44: cpu.neg(); return 15;
-    case 0x45: cpu.pc = cpu.pop(); return 14; // RETN (IFF not modeled)
-    case 0x4d: cpu.pc = cpu.pop(); return 14; // RETI
+    // RETN / RETI: pop PC, then copy IFF2 to IFF1 (the FAQ: "All the ED xx
+    // RET? instructions copy IFF2 to IFF1, even RETI"). RETI's daisy-chain
+    // end-of-interrupt signalling to peripheral logic is M12 (device) work.
+    case 0x45: case 0x4d:
+      cpu.pc = cpu.pop();
+      cpu.iff1 = cpu.iff2;
+      return 14;
     case 0x46: cpu.im = 0; return 8;
     case 0x56: cpu.im = 1; return 8;
     case 0x5e: cpu.im = 2; return 8;
     // --- LD I,A / LD R,A / LD A,I / LD A,R ---
     case 0x47: cpu.i = cpu.a; return 9;
     case 0x4f: cpu.r = cpu.a & 0xff; return 9;
-    case 0x57: { // LD A,I — PV mirrors Z (no IFF modeling)
+    case 0x57: { // LD A,I — PV reflects IFF2 (the interrupt-enable state)
       cpu.a = cpu.i;
-      cpu.f = (cpu.f & F_C) | cpu.zpv(cpu.i) | (cpu.i === 0 ? F_PV : 0);
+      cpu.f = (cpu.f & F_C) | (cpu.zpv(cpu.i) & ~F_PV) | (cpu.iff2 ? F_PV : 0);
       return 9;
     }
-    case 0x5f: { // LD A,R — PV mirrors Z (no IFF modeling)
+    case 0x5f: { // LD A,R — PV reflects IFF2 (the FAQ: both copy IFF2 to P/V)
       cpu.a = cpu.r;
-      cpu.f = (cpu.f & F_C) | cpu.zpv(cpu.r) | (cpu.r === 0 ? F_PV : 0);
+      cpu.f = (cpu.f & F_C) | (cpu.zpv(cpu.r) & ~F_PV) | (cpu.iff2 ? F_PV : 0);
       return 9;
     }
     // --- RLD / RRD ---

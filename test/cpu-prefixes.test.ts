@@ -162,20 +162,25 @@ describe('ED — transfers, neg, IM, I/R, RLD/RRD, IN/OUT (C)', () => {
     expect(run([0xed, 0x46]).t).toBe(8);
   });
 
-  it('LD I,A / LD A,I — PV mirrors Z (no IFF modeling), 9 T', () => {
+  it('LD I,A / LD A,I — PV reflects IFF2 (M10.1), 9 T', () => {
     const wr = run([0xed, 0x47], { setup: (c) => { c.a = 0x37; } });
     expect(wr.cpu.i).toBe(0x37);
     expect(wr.t).toBe(9);
 
-    // I = 0: Z set, PV mirrors Z
+    // I = 0: Z set; PV <- IFF2 (clear here) — parity no longer feeds PV
     const zero = run([0xed, 0x57], { setup: (c) => { c.i = 0x00; c.f = F_C; } });
     expect(zero.cpu.a).toBe(0x00);
-    expect(docFlags(zero.cpu)).toEqual({ C: true, N: false, PV: true, H: false, Z: true, S: false });
+    expect(docFlags(zero.cpu)).toEqual({ C: true, N: false, PV: false, H: false, Z: true, S: false });
 
-    // I = 0x12: even parity -> PV set, Z clear
+    // I = 0x12 (even parity): PV still tracks IFF2, not parity
     const pv = run([0xed, 0x57], { setup: (c) => { c.i = 0x12; } });
-    expect(docFlags(pv.cpu).PV).toBe(true);
+    expect(docFlags(pv.cpu).PV).toBe(false);
     expect(docFlags(pv.cpu).Z).toBe(false);
+
+    // IFF2 set -> PV set even for odd-parity I
+    const iff = run([0xed, 0x57], { setup: (c) => { c.i = 0x13; c.iff2 = true; } });
+    expect(docFlags(iff.cpu).PV).toBe(true);
+    expect(docFlags(iff.cpu).Z).toBe(false);
   });
 
   it('LD R,A / LD A,R', () => {
