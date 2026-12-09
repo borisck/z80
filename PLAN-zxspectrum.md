@@ -309,11 +309,45 @@ before touching src; browser smoke scripts stay outside the repo.
       the held-INT trace meanwhile confirmed level-triggered semantics and the
       EI delay). typecheck + build + 1870 tests green; no debugger behaviour
       change.
-- [ ] **M10.2 — test.** Interrupt unit tests from the Z80 spec: INT acceptance
+- [x] **M10.2 — test.** Interrupt unit tests from the Z80 spec: INT acceptance
       at instruction boundaries (not mid-instruction), HALT+INT, IFF2/EI dance,
       IM2 vector fetch (R behaviour, contended-bus hook), NMI priority over
       INT, RETN/RETI, 1870-test regression.
-- [ ] **M10.3 — fix.** Triage; re-run green.
+      *Result:* done — `test/interrupts.test.ts`, 22 tests written from the
+      spec (Zilog manual / Spectrum FAQ / Z80CPU.book), not snapshots: INT
+      acceptance at instruction boundaries incl. a peripheral raising /INT
+      mid-instruction through a bus write hook (the instruction completes,
+      acceptance lands at the next boundary) and level-triggered lines held
+      while masked; IM1 ack (13 T, RST 0x38, interrupted PC pushed, IFF1+IFF2
+      reset, R +1 on the ack M1); IM2 (19 T, handler from the I:bus-byte
+      table, R +1 ack-only — the table read must not increment; a VecBus
+      logs every ack at the current T-state, the hook M11 places contention
+      waits with); IM2 with a bus lacking intAck → 0xff vector byte; IM0
+      (bus byte executed as an opcode: RST → 12 T = 1 + 11, the FAQ figure,
+      single hardware push; operand fetch from the interrupted PC = the
+      documented M10 simplification); NMI (11 T, 0x0066, IFF1 reset / IFF2
+      unchanged, accepted while masked, priority over a pending INT which is
+      then still serviced); EI's one-instruction delay (exactly one
+      instruction between EI and INT acceptance; EI sets IFF1+IFF2, DI resets
+      both per the Zilog manual — verified against references before writing
+      the expectations; NMI not blocked by the delay); RETN/RETI (pop PC,
+      IFF1 ← IFF2, both directions, 14 T); HALT (4 T/cycle, woken by INT and
+      NMI, EI;HALT ordering); reset() clears the interrupt system; the
+      FlatMachine registry + the M10 acceptance test now in-repo (synthetic
+      50 Hz INT, IM2 handler loop, 3 services over 3 periods, RETI restores
+      the enable). First run: 19/22 green; the 3 failures were one real
+      engine defect — `acceptInt`/`acceptNmi` never cleared `cpu.halted`, so
+      a CPU woken from HALT ran the ack sequence (correct T/PC) but then
+      re-entered the 4 T HALT loop on the next step instead of executing the
+      handler. Fixed in src (both acceptance paths clear `halted` — leaving
+      HALT is the definition of acceptance waking the CPU). Debugger
+      unaffected: `main.ts` never asserts intLine/nmiLine, so the acceptance
+      paths are unreachable there. Re-run: typecheck + build + 1892 tests
+      green.
+- [x] **M10.3 — fix.** Triage; re-run green.
+      *Result:* no-op — the only triage was the HALT-wake defect above
+      (found and fixed during M10.2, test-side expectations all held);
+      re-run green: typecheck + build + 1892 tests.
 
 **Acceptance:** a headless "flat machine" can service a synthetic 50 Hz INT and
 run an IM2 handler loop; all existing tests green; no behaviour change for the

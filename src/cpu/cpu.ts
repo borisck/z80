@@ -415,6 +415,7 @@ export class Z80 {
   private acceptNmi(): number {
     this.nmiLine = false;
     this.iff1 = false;
+    this.halted = false; // acceptance leaves the HALT state (wake-up path)
     this.ackIncrementR();
     this.push(this.pc);
     this.pc = 0x0066;
@@ -430,6 +431,7 @@ export class Z80 {
     this.intLine = false;
     this.iff1 = false;
     this.iff2 = false;
+    this.halted = false; // acceptance leaves the HALT state (wake-up path)
     this.ackIncrementR();
     switch (this.im) {
       case 0: {
