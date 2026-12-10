@@ -7,6 +7,7 @@ import { execCb } from './cb';
 import { execEd } from './ed';
 import { execIndexed } from './idx';
 import { Bus, FlatBus } from './bus';
+import { AccessPhase, AccessRow, MAIN_TABLE, CB_TABLE, ED_TABLE } from './access-table';
 
 // 8-bit register codes used by r(i)/rw(i, v)
 export const REG_B = 0, REG_C = 1, REG_D = 2, REG_E = 3, REG_H = 4, REG_L = 5;
@@ -62,6 +63,29 @@ export class Z80 {
    */
   eiDelay = 0;
 
+  // ---- access plan (M11.1) ---------------------------------------------------
+  /**
+   * The current instruction's access-phase row (FAQ Instruction Breakdown,
+   * transcribed in access-table.ts). Null while the plan machinery is inert —
+   * i.e. whenever the bus has no waitCycles() (FlatBus, every pre-M11 machine):
+   * planAccess() then never runs and behaviour is bit-identical to M10.
+   */
+  plan: AccessPhase[] | null = null;
+  /** Index into plan of the phase being consumed next. */
+  planCursor = 0;
+  /** T offset (from planStepT) at which plan[planCursor] starts. */
+  planOffset = 0;
+  /** tStates at the start of the current step() — the plan's time origin. */
+  planStepT = 0;
+  /** Wait cycles the machine added during this step (folded into tStates). */
+  planWaits = 0;
+  /**
+   * after hook of the last consumed access phase, invoked by fetch() with the
+   * byte just fetched (runtime-only: installs rows keyed by CB/ED/indexed
+   * opcodes; table data never sets it).
+   */
+  planPendingAfter: ((byte: number) => void) | undefined;
+
   constructor() {
     this.reset();
   }
@@ -81,6 +105,13 @@ export class Z80 {
     this.iff1 = false; this.iff2 = false;
     this.intLine = false; this.nmiLine = false;
     this.eiDelay = 0;
+    // Access plan (M11.1): rebuilt at the start of every step().
+    this.plan = null;
+    this.planCursor = 0;
+    this.planOffset = 0;
+    this.planStepT = 0;
+    this.planWaits = 0;
+    this.planPendingAfter = undefined;
   }
 
   // ---- register-pair access ----------------------------------------------
@@ -142,13 +173,13 @@ export class Z80 {
   }
 
   // ---- memory (all access routed through the bus, M10.1) -------------------
-  read8(addr: number): number { return this.bus.read8(addr, this.tStates); }
+  read8(addr: number): number { this.planAccess('mem', addr); return this.bus.read8(addr, this.tStates); }
 
   read16(addr: number): number {
     return this.read8(addr) | (this.read8((addr + 1) & 0xffff) << 8);
   }
 
-  write8(addr: number, v: number): void { this.bus.write8(addr, v, this.tStates); }
+  write8(addr: number, v: number): void { this.planAccess('mem', addr); this.bus.write8(addr, v, this.tStates); }
 
   write16(addr: number, v: number): void {
     this.write8(addr, v & 0xff);
@@ -160,9 +191,9 @@ export class Z80 {
    * The debugger overrides this on the instance for its console port, so the
    * override keeps winning — machines with real devices install a Bus instead.
    */
-  portIn(addr: number): number { return this.bus.in8(addr, this.tStates); }
+  portIn(addr: number): number { this.planAccess('io', addr); return this.bus.in8(addr, this.tStates); }
   /** I/O write; default implementation delegates to the bus (FlatBus: discard). */
-  portOut(addr: number, v: number): void { this.bus.out8(addr, v, this.tStates); }
+  portOut(addr: number, v: number): void { this.planAccess('io', addr); this.bus.out8(addr, v, this.tStates); }
 
   // ---- fetch / stack ------------------------------------------------------
   /** Fetch next byte, incrementing PC and the low 7 bits of R. */
@@ -170,6 +201,11 @@ export class Z80 {
     const v = this.read8(this.pc);
     this.pc = (this.pc + 1) & 0xffff;
     this.r = (this.r & 0x80) | ((this.r + 1) & 0x7f);
+    if (this.planPendingAfter) {
+      const after = this.planPendingAfter;
+      this.planPendingAfter = undefined;
+      after(v); // install the row keyed by this byte (CB/ED/indexed opcodes)
+    }
     return v;
   }
 
@@ -354,6 +390,181 @@ export class Z80 {
     this.f = (fl & ~(F_X3 | F_Y5 | F_S | F_Z)) | this.xy(this.l);
   }
 
+  // ---- access plan machinery (M11.1) -----------------------------------------
+  /**
+   * Start a new step's plan. Inert unless the bus implements waitCycles() —
+   * FlatBus and every pre-M11 machine keep the M10 behaviour exactly (plan
+   * stays null, planAccess() is a no-op, step() returns the handler's T).
+   * The bootstrap phase covers the opcode fetch (4 T at PC); its after hook
+   * installs the row for the fetched byte.
+   */
+  private planBegin(): void {
+    this.planWaits = 0;
+    this.planPendingAfter = undefined;
+    if (!this.bus.waitCycles) { this.plan = null; return; }
+    this.planStepT = this.tStates;
+    this.planCursor = 0;
+    this.planOffset = 0;
+    this.plan = [{
+      dur: 4, access: 'mem',
+      after: (op: number) => this.planAfterOpcode(op),
+    }];
+  }
+
+  /** Replace the plan wholesale (interrupt acceptances install their own rows). */
+  private planInterrupt(row: AccessPhase[]): void {
+    if (!this.bus.waitCycles) return; // planBegin left plan null
+    this.plan = row;
+    this.planCursor = 0;
+    this.planOffset = 0;
+    this.planPendingAfter = undefined;
+  }
+
+  /**
+   * One bus access at `addr`: query the machine for wait cycles at the phase's
+   * absolute T-state (planStepT + offset) and fold them into the plan's clock
+   * so every later access point shifts accordingly. The address always comes
+   * from the bus call itself, never from the table. The machine is asked about
+   * the phase's declared kind (the table is the authority; M11.2 checks the
+   * table against the handlers' real calls); `kind` is a defensive fallback.
+   */
+  private planAccess(kind: 'mem' | 'io', addr: number): void {
+    const plan = this.plan;
+    if (!plan || !this.bus.waitCycles) return;
+    // Skip pure-time filler phases.
+    while (this.planCursor < plan.length && !plan[this.planCursor]!.access) {
+      this.planOffset += plan[this.planCursor]!.dur;
+      this.planCursor++;
+    }
+    if (this.planCursor >= plan.length) return; // exhausted (block-instruction repeats, ...)
+    const ph = plan[this.planCursor]!;
+    const w = this.bus.waitCycles(ph.access ?? kind, addr, this.planStepT + this.planOffset);
+    this.planOffset += ph.dur + w;
+    this.planWaits += w;
+    this.planCursor++;
+    this.planPendingAfter = ph.after;
+  }
+
+  /**
+   * Eager zero-duration fetch phase for the byte after a CB/ED prefix (or an
+   * IM0 acknowledge prefix): the real fetch duration (row[1].dur — 4 T, or
+   * 5 T for the ED LD A,I/R family) is added by the hook when the byte
+   * arrives, then the row's tail is appended.
+   */
+  private eagerOp2Phase(tbl: AccessRow[]): AccessPhase {
+    return {
+      dur: 0, access: 'mem',
+      after: (op2: number) => {
+        const row = tbl[op2]!; // tables are dense: every byte has a row
+        this.planOffset += row[1]!.dur;
+        this.plan = this.plan!.slice(0, this.planCursor + 1).concat(row.slice(2));
+      },
+    };
+  }
+
+  /**
+   * Bootstrap after hook: the opcode byte just fetched. Normal opcodes get
+   * their main-table row (row[0] — the fetch phase that just happened — is
+   * skipped via cursor = 1, corrected for rows whose fetch phase is not 4 T).
+   * Prefix bytes install an eager fetch phase for the byte they introduce.
+   */
+  private planAfterOpcode(op: number): void {
+    if (op === 0xcb || op === 0xed) {
+      this.plan = [this.eagerOp2Phase(op === 0xcb ? CB_TABLE : ED_TABLE)];
+      this.planCursor = 0;
+      return; // planOffset kept: the op2 fetch starts where the prefix fetch ended
+    }
+    if (op === 0xdd || op === 0xfd) {
+      this.plan = [{
+        dur: 4, access: 'mem',
+        after: (op2: number) => this.planAfterIndexedPrefix(op2),
+      }];
+      this.planCursor = 0;
+      return;
+    }
+    const row = MAIN_TABLE[op]!;
+    this.plan = row;
+    this.planCursor = 1; // row[0] is the opcode-fetch phase that just happened
+    this.planOffset += row[0]!.dur - 4; // bootstrap assumed a 4-T fetch phase
+  }
+
+  /**
+   * The byte after a DD/FD prefix was fetched — mirrors execIndexed's
+   * dispatch: the CB sub-prefix gets its indexed row, DD/FD 0x76 is a 4-T NOP
+   * (no phases), the LD/ALU/INC/DEC/LD-n memory-slot cases get their indexed
+   * rows, and everything else (the explicit 16-bit cases and plain
+   * delegations) follows the main row minus its leading fetch phase.
+   */
+  private planAfterIndexedPrefix(op2: number): void {
+    this.planCursor = 0;
+    if (op2 === 0xcb) {
+      // DD CB d op: disp fetch, op-byte fetch, (IX+d) read, and — for
+      // everything but BIT — the (IX+d) write (FAQ "ii+n(write):3").
+      this.plan = [
+        { dur: 3, access: 'mem' }, // d
+        {
+          dur: 3, access: 'mem',
+          after: (op3: number) => {
+            if (op3 < 0x40 || op3 >= 0x80) this.plan!.push({ dur: 3, access: 'mem' });
+          },
+        },
+        { dur: 1 }, { dur: 1 },
+        { dur: 3, access: 'mem' }, // (IX+d) read
+        { dur: 1 }, // FAQ "ii+n:1"
+      ];
+      return;
+    }
+    if (op2 === 0x76) { this.plan = []; return; } // DD/FD 76: timing-only NOP
+    const usesMemSlot = op2 === 0x34 || op2 === 0x35 || op2 === 0x36 ||
+      (op2 >= 0x80 && op2 <= 0xbf && (op2 & 7) === 6) ||
+      (op2 >= 0x40 && op2 <= 0x7f && ((op2 & 7) === 6 || ((op2 >> 3) & 7) === 6));
+    if (!usesMemSlot) {
+      this.plan = MAIN_TABLE[op2]!.slice(1);
+      return;
+    }
+    const F5: AccessPhase[] = [{ dur: 1 }, { dur: 1 }, { dur: 1 }, { dur: 1 }, { dur: 1 }];
+    const d: AccessPhase = { dur: 3, access: 'mem' }; // the displacement fetch
+    if (op2 === 0x36) {
+      // LD (ii+n),n: fetch n, two filler T, then the write.
+      this.plan = [d, { dur: 3, access: 'mem' }, { dur: 1 }, { dur: 1 }, { dur: 3, access: 'mem' }];
+    } else if (op2 === 0x34 || op2 === 0x35) {
+      // INC/DEC (ii+n): five filler T, read, one filler T, write.
+      this.plan = [d, ...F5, { dur: 3, access: 'mem' }, { dur: 1 }, { dur: 3, access: 'mem' }];
+    } else if (op2 >= 0x80 || (op2 & 7) === 6) {
+      // ALU A,(ii+n) / LD r,(ii+n): five filler T, then the read.
+      this.plan = [d, ...F5, { dur: 3, access: 'mem' }];
+    } else {
+      // LD (ii+n),r: five filler T, then the write.
+      this.plan = [d, ...F5, { dur: 3, access: 'mem' }];
+    }
+  }
+
+  /**
+   * IM0 acknowledge: the opcode byte came from the interrupting device during
+   * the ack M1 cycle (/IORQ, not /MREQ — never contended), not from a memory
+   * fetch at PC. Plan: 1 T of pure-time ack overhead, then the opcode's row
+   * with its leading fetch phase demoted to pure time. (A CB/ED/indexed ack
+   * byte still fetches its second byte from memory at PC — the M10 model.)
+   */
+  private planAckOpcode(op: number): void {
+    if (!this.bus.waitCycles) return;
+    this.planCursor = 0;
+    this.planOffset = 0;
+    if (op === 0xcb || op === 0xed) {
+      this.plan = [{ dur: 1 }, this.eagerOp2Phase(op === 0xcb ? CB_TABLE : ED_TABLE)];
+      return;
+    }
+    if (op === 0xdd || op === 0xfd) {
+      this.plan = [
+        { dur: 1 },
+        { dur: 4, access: 'mem', after: (op2: number) => this.planAfterIndexedPrefix(op2) },
+      ];
+      return;
+    }
+    const row = MAIN_TABLE[op]!;
+    this.plan = [{ dur: 1 }, { dur: row[0]!.dur }, ...row.slice(1)];
+  }
+
   // ---- dispatch --------------------------------------------------------------
   /**
    * Execute one instruction. Returns the number of T-states consumed.
@@ -365,6 +576,7 @@ export class Z80 {
    * is exactly the old fetch-dispatch path.
    */
   step(): number {
+    this.planBegin();
     let t: number;
     if (this.nmiLine) {
       t = this.acceptNmi();
@@ -383,9 +595,11 @@ export class Z80 {
         default: t = execMain(this, op); break;
       }
     }
+    // Waits the machine inserted (M11.1) extend this instruction's cost.
+    const total = t + this.planWaits;
     if (this.eiDelay > 0) this.eiDelay--;
-    this.tStates += t;
-    return t;
+    this.tStates += total;
+    return total;
   }
 
   private execCbHandler(): number { return execCb(this); }
@@ -413,6 +627,9 @@ export class Z80 {
    * vector 0x0066. 11 T per the FAQ (M1 5 + M2 3 + M3 3).
    */
   private acceptNmi(): number {
+    // Access placement (approximation matching the 11-T total): ack M1 pure
+    // time, then the two push writes as 3-T memory phases.
+    this.planInterrupt([{ dur: 5 }, { dur: 3, access: 'mem' }, { dur: 3, access: 'mem' }]);
     this.nmiLine = false;
     this.iff1 = false;
     this.halted = false; // acceptance leaves the HALT state (wake-up path)
@@ -443,10 +660,19 @@ export class Z80 {
         // ack overhead on top of the opcode's own cost (RST byte: 12 T, the
         // FAQ's IM0 figure).
         const byte = this.intAckByte();
+        this.planAckOpcode(byte);
         return 1 + this.execAckOpcode(byte);
       }
       case 2: {
         // Vector = I : bus byte; the 16-bit table entry is the handler.
+        // Placement (approximation, 19 T): ack M1 pure time, the two push
+        // writes, then the vector lo/hi reads — the handler's call order.
+        this.planInterrupt([
+          { dur: 5 },
+          { dur: 3, access: 'mem' }, { dur: 3, access: 'mem' },
+          { dur: 3, access: 'mem' }, { dur: 3, access: 'mem' },
+          { dur: 1 }, { dur: 1 },
+        ]);
         const vec = this.intAckByte();
         const addr = (this.i << 8) | vec;
         this.push(this.pc);
@@ -454,7 +680,13 @@ export class Z80 {
         return 19;
       }
       default: {
-        // IM 1: RST 0x38.
+        // IM 1: RST 0x38. Placement (approximation, 13 T): ack M1 pure time,
+        // the two push writes, then filler.
+        this.planInterrupt([
+          { dur: 5 },
+          { dur: 3, access: 'mem' }, { dur: 3, access: 'mem' },
+          { dur: 2 },
+        ]);
         this.push(this.pc);
         this.pc = 0x0038;
         return 13;

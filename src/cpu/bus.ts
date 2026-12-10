@@ -32,6 +32,19 @@ export interface Bus {
    * the byte is only *used* in IM0/IM2.
    */
   intAck?(t: number): number;
+  /**
+   * Extra T-states the machine inserts at an access (contention). The CPU
+   * polls this before every memory/IO access of an instruction, at the
+   * access's absolute T-state (`t` = instruction-start T + the access-point
+   * table's phase offsets, waits included — see access-table.ts). `kind`
+   * distinguishes memory from I/O accesses; `addr` is the access address/port
+   * as the CPU issued it. The returned wait is added to the access phase's
+   * duration, so later access points shift accordingly.
+   *
+   * Optional: buses without it (FlatBus) get zero waits and the access-point
+   * machinery stays completely inert — M10 behaviour is unchanged.
+   */
+  waitCycles?(kind: 'mem' | 'io', addr: number, t: number): number;
 }
 
 /**

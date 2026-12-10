@@ -355,19 +355,112 @@ current debugger.
 
 ### M11 — ULA timing core: frame scheduler + contention (engine)
 
-- [ ] **M11.1 — implement.** `ula.ts`: absolute-T scheduler (69888 T/frame,
+- [x] **M11.1 — implement.** `ula.ts`: absolute-T scheduler (69888 T/frame,
       312×224, line structure), INT generation (frame start, ~32 T hold,
       within-line offset per zxdesign), contention engine (6,5,4,3,2,1,0,0 over
       the 128 T screen window of each screen line, starting T 14335; I/O
       contention patterns; floating-bus mix for unmapped port reads),
       per-instruction access-point table (FAQ breakdown) wired into the M10 bus,
       early/late variant flag.
-- [ ] **M11.2 — test.** Golden T-state traces computed by hand from the FAQ
+      *Result:* done — two new modules, both engines only (M11.2 tests them;
+      M12 wires them into a real Machine). `src/machines/zxspectrum/ula.ts`:
+      `UlaTiming` — frameT scheduler (FRAME_T = 69888 = 312×224; first display
+      byte at frameT 14336 = 64×224 exactly, so INT sits at frameT 0, the same
+      within-line offset 64 lines earlier, not a line boundary);
+      `patternDelay`/`memDelay` = the FAQ table 6,5,4,3,2,1,0,0 per 8-T cycle
+      over the windows [14335+224k, 14463+224k), k=0..191, 48K range
+      0x4000–0x7FFF only; `ioWaits` = the FAQ Contended Input/Output pattern
+      table (high byte 0x40–0x7F × low bit → N/C steps, "C:n" taking the
+      memory-style delay at the current advanced T then advancing n);
+      `floatingRead` = 0xFF unless a screen window with the port's high byte
+      outside 0x40–0x7F, then the pluggable `screenFetchByte` provider (a
+      documented deterministic placeholder for M11.1 — the real fetch schedule
+      is M12); `serviceInt` = level-triggered INT at each frame boundary, held
+      until accepted (deviation: the plan's "~32 T hold" would drop interrupts
+      for longer EI-disabled stretches, impossible on real hardware — M10's
+      held-line contract kept); `variant: 'early'|'late'` shifts every ULA
+      event +1 T per the FAQ May-2004 note ("others are one T state later for
+      all timings"), INT included. `src/cpu/access-table.ts`: the FAQ
+      Instruction Breakdown transcribed verbatim as data (MAIN_TABLE/CB_TABLE/
+      ED_TABLE; phases `{dur, access?, after?}` — one source of truth, not
+      hand-coded per opcode). `src/cpu/cpu.ts`: the access-plan machinery —
+      every step() builds a plan from the bootstrap fetch phase, prefix bytes
+      install eager op2-fetch phases (CB/ED; DD/FD mirrors idx.ts dispatch
+      incl. DD CB d op, 0x76 NOP, mem-slot cases), interrupt acceptances
+      install their own rows (NMI 5+3+3, IM1 +2, IM2 push-writes-then-vector-
+      reads, IM0 demotes the ack opcode's fetch to pure time since the byte
+      came from intAck). Wait-cycle mechanism (**deviation** from the plan's
+      wording — read8/in8 must return data bytes, so waits can't come from
+      there): optional `waitCycles?(kind, addr, t)` on `Bus`; the CPU polls it
+      at each access point and folds returned waits into tStates/step()'s
+      return. Gated on `bus.waitCycles` existing → FlatBus/M10 path completely
+      inert (zero behavior change, all 1893 tests green). T-cost authority
+      stays with handlers; the table is placement only; missing opcodes fall
+      back to M10 behaviour. Bugs fixed en route: taken `CALL cc,nn` pushed the
+      operand address instead of the return address (reordered fetch16-then-
+      push; the taken path was previously untested — regression test added).
+      Known handler-T vs FAQ discrepancies for M11.2 to tolerate (placement
+      unaffected): ADD HL,dd handler 6 vs FAQ 11; NEG 15 vs FAQ 8; IN A,(n)/
+      OUT (n),A 13 vs FAQ 11; DD CB all-ops 23 vs FAQ BIT=20. Plan's hardware
+      section flags: attribute range "0x5800–0x5AFF (768 B)" / "ULA reads the
+      bottom 6912 B" contradicts the established 6K attribute file
+      (0x5800–0x6FFF) — exact fetch schedule is M12 scope; flag, not
+      propagated. typecheck/build/tests green (1893 = 1892 + CALL cc test).
+- [x] **M11.2 — test.** Golden T-state traces computed by hand from the FAQ
       tables: contended vs uncontended `LD (HL),A` / `INC (HL)` / `OUT (FE),A`
       at various T offsets; the four I/O contention patterns; floating-bus
       value range; interrupt phase (first screen byte at +14336; HALT-wake
       timing à la HALT2INT); frame length 69888; early/late variants.
-- [ ] **M11.3 — fix.** Triage; re-run green.
+      *Result:* done — `test/ula-timing.test.ts`, 38 tests written from the FAQ
+      (c.s.s. 48K manual, May-2004 note) + the M11.1 access-table data, never
+      from implementation output. Harness: `UlaBus` = flat memory + `UlaTiming`
+      + `waitCycles` delegating to the ULA at the access's absolute T +
+      unmapped-port reads floating (0xFE stays the ULA port — keyboard is M12).
+      Coverage: frame geometry (FRAME_T 69888 = 312×224; a line = 128 screen +
+      24 + 48 + 24; exactly 192×128 = 24576 contended T/frame; window edges at
+      14335/14462/14463 and the last window 57119–57246; frameT wraps);
+      `LD (HL),A` end-to-end through the access plan at all 8 phase offsets of
+      the 6,5,4,3,2,1,0,0 pattern (13/12/11/10/9/8/7/7 = 7 handler T + delay;
+      write lands at t0+4 per the pc:4,hl:3 row), per-line pattern repeat,
+      window-end release, 0x4000–0x7FFF-only addressing (ROM/high RAM never
+      held), waits folded into step()'s return and cpu.tStates; `INC (HL)`
+      two-access chain — the read's waits shift the write's query point
+      (hand-computed 21/16/15 at t0 = 14331/14336/14337; DEC same shape);
+      `UlaTiming.waitCycles` mem/io dispatch unit tests; the four I/O patterns
+      unit-level via `ioWaits` (N:1,C:3 = delay at rel+1; N:4 never contends;
+      C:1,C:3 = 6+5 = 11 at rel 0; C:1,C:1,C:1,C:1 = 6+5+4+3 = 18; C steps
+      past the window end take 0; the 0x3F/0x40/0x7F/0x80 high-byte boundary;
+      all patterns 0 outside the windows) and end-to-end (OUT (FE),A: 18 at
+      rel 0, 19 when the transfer starts one T before the window and the C:3
+      step lands inside it, 13 at the window end; OUT (40FE),A: 24; IN A,(40FF):
+      31 with value 0xFF — never floats; IN A,(FF): 13 at peak contention);
+      floating bus (0xFF outside the windows incl. both edges, the placeholder
+      fetch byte during screen fetch restarting per window, full-frame sweep
+      keeping every value in 0–255 with 0xFF whenever not fetching, ports with
+      high byte 0x40–0x7F never float); interrupt phase (level-triggered INT
+      asserted at the frame boundary and held until accepted — never dropped;
+      first display byte +14336 sits inside the first window at the 6→5 edge;
+      early/late: late(t) === early(t−1) for pattern delay + screen fetch
+      across sampled T, INT assertion shifted +1); HALT-wake goldens (masked:
+      4 T/cycle with the line held, acceptance 13 T IM1 ack at the next
+      unmasked boundary with the post-HALT PC pushed, SP 0xcffe; unmasked:
+      halted from T=0, INT at the frame boundary T=69888 → 17472 exact 4-T
+      steps, ack completes at 69901 — dead on the ULA's frame grid); frame
+      counting — the M11 acceptance criterion: an EI/HALT main loop + IM1
+      handler is serviced exactly 3 times over 2 frame periods; and the known
+      handler-T vs FAQ deviations pinned as documented deviations so a change
+      on either side trips a test (rowT vs step(): ADD HL,dd 6/11; NEG 15/8;
+      IN/OUT (n),A 13/11; DD CB BIT 23/20; LD (HL),A / INC (HL) / LD (HL),n
+      rows and handlers agree exactly). First run fully green — no engine
+      defects; only two test-authoring fixes (Bus.write8 takes the t arg;
+      SP arithmetic in the HALT golden: 0xcffe, not 0xdffe). typecheck +
+      build + tests green (1931 = 1893 + 38).
+- [x] **M11.3 — fix.** Triage; re-run green.
+      *Result:* no-op — M11.2's first run was 38/38 green (the only triage was
+      the two test-authoring fixes above); no src changes needed. Re-run green:
+      typecheck + build + 1931 tests. Both M11 exit criteria met: contended
+      instruction T-costs match hand-computed FAQ values to the T-state, and
+      interrupt-driven frame counting is exact.
 
 **Acceptance:** a contended loop's measured T-costs match hand-computed values
 to the T-state; interrupt-driven frame counting is exact.

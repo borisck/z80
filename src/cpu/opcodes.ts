@@ -178,8 +178,9 @@ function execMisc(cpu: Z80, op: number): number {
       return 10;
     case 4: // CALL cc,nn — 10 T not taken, 17 T taken
       if (!condOk(cpu, cc, parity)) { cpu.fetch16(); return 10; }
-      cpu.push(cpu.pc);
-      cpu.pc = cpu.fetch16();
+      // Fetch the operand before pushing (FAQ breakdown: pc+2 phases, then the
+      // push) — after fetch16, PC is the return address.
+      { const nn = cpu.fetch16(); cpu.push(cpu.pc); cpu.pc = nn; }
       return 17;
     case 5: { // PUSH qq
       const sel = (op >> 4) & 3;

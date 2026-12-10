@@ -358,6 +358,14 @@ describe('jumps, calls, returns', () => {
     expect(t).toBe(10);
   });
 
+  it('CALL cc,nn — taken pushes the return address (past the operand)', () => {
+    const { cpu, t } = run([0xc4, 0x00, 0x50], { setup: (c) => { c.sp = 0x2000; } }); // CALL NZ, taken
+    expect(cpu.pc).toBe(0x5000);
+    expect(cpu.sp).toBe(0x1ffe);
+    expect(cpu.read16(0x1ffe)).toBe(ORG + 3);
+    expect(t).toBe(17);
+  });
+
   it('PUSH/POP qq — stack layout and SP movement', () => {
     const { cpu, t } = run([0xc5, 0xd1], { setup: (c) => { c.sp = 0x2000; c.bc = 0x1234; }, steps: 2 });
     expect(cpu.bc).toBe(0x1234);
