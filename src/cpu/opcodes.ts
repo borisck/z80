@@ -112,9 +112,9 @@ function execRn(cpu: Z80, op: number): number {
 /** 0xC0-0xFF: RET/POP/JP/CALL/PUSH/ALU n/RST plus the irregular members. */
 function execMisc(cpu: Z80, op: number): number {
   switch (op) {
-    case 0xd3: { // OUT (n),A
+    case 0xd3: { // OUT (n),A — Z80 manual: the accumulator drives A8-A15
       const n = cpu.fetch();
-      cpu.portOut((cpu.b << 8) | n, cpu.a);
+      cpu.portOut((cpu.a << 8) | n, cpu.a);
       return 13;
     }
     case 0xd9: { // EXX
@@ -123,9 +123,9 @@ function execMisc(cpu: Z80, op: number): number {
       t = cpu.hl; cpu.hl = cpu.hl2; cpu.hl2 = t;
       return 4;
     }
-    case 0xdb: { // IN A,(n)
+    case 0xdb: { // IN A,(n) — Z80 manual: the accumulator drives A8-A15
       const n = cpu.fetch();
-      cpu.a = cpu.portIn((cpu.b << 8) | n);
+      cpu.a = cpu.portIn((cpu.a << 8) | n); // port addressed before A is overwritten
       return 13;
     }
     case 0xeb: { // EX DE,HL

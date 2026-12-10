@@ -6,9 +6,11 @@
 //
 // Console convention: the debugger maps the I/O port CONSOLE_PORT to its
 // Console pane — every byte OUTed to that port appends one character to the
-// pane; reads from the port return 0 (there is no keyboard). Note the core's
-// OUT (n),A / IN A,(n) take the port address as (B << 8) | n (see opcodes.ts),
-// so programs keep B = 0 for the 16-bit address to equal CONSOLE_PORT.
+// pane; reads from the port return 0 (there is no keyboard). Use the
+// register-indirect form OUT (C),A with BC = CONSOLE_PORT: per the Z80 manual
+// the accumulator drives A8-A15 for OUT (n),A / IN A,(n), while the
+// register-indirect and block forms take the high byte from B — so the
+// indirect form is the one whose port address is the full 16-bit BC.
 //
 // The tokenizer has no string literals (tokens.ts), so the console example
 // spells its characters as hex DB values.
@@ -44,14 +46,15 @@ loop:   add  hl, bc
     name: 'Console hello',
     code: `\
 ; Prints a string through the console port: every OUT to port 0x0001 appends
-; one character to the Console pane. B stays 0, so the port address
-; (B << 8) | n is 0x0001. Expected console output: HELLO, Z80!
+; one character to the Console pane. OUT (C),A takes the port address from the
+; full BC, so LD BC,1 selects 0x0001. Expected console output: HELLO, Z80!
         org 0x8000
 start:  ld   hl, msg
+        ld   bc, 1         ; B = 0, C = 1 → port 0x0001
 next:   ld   a, (hl)
         or   a             ; sets Z when the byte is the terminator
         jr   z, done
-        out  (1), a
+        out  (c), a
         inc  hl
         jr   next
 done:   halt

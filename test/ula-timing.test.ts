@@ -330,27 +330,27 @@ describe('I/O contention — the four FAQ patterns (ula.ioWaits)', () => {
 describe('I/O contention end-to-end (IN/OUT (n),A = pc:4, pc+1:3, IO → transfer at t0+7)', () => {
   it('OUT (FE),A — N:1,C:3 through the access plan', () => {
     // t0 = 14328 → IO @ 14335 (rel 0): wait = delay(14336) = 5 → 13 + 5 = 18.
-    const { cpu } = makeUlaCpu([0xd3, 0xfe], { t0: 14328, setup: (c) => { c.a = 0x27; c.b = 0; } });
+    const { cpu } = makeUlaCpu([0xd3, 0xfe], { t0: 14328, setup: (c) => { c.a = 0x00; c.b = 0x34; } });
     expect(cpu.step()).toBe(18);
     // t0 = 14327 → IO @ 14334: the transfer *starts* one T before the window;
     // the C:3 step lands at 14335 (rel 0 → 6) → 13 + 6 = 19. The ULA holds
     // the access even though its first T is uncontended.
-    const c2 = makeUlaCpu([0xd3, 0xfe], { t0: 14327, setup: (c) => { c.a = 0x27; c.b = 0; } });
+    const c2 = makeUlaCpu([0xd3, 0xfe], { t0: 14327, setup: (c) => { c.a = 0x00; c.b = 0x34; } });
     expect(c2.cpu.step()).toBe(19);
     // t0 = 14455 → IO @ 14462 (rel 127): C step at 14463 = border → 13.
-    const c3 = makeUlaCpu([0xd3, 0xfe], { t0: 14455, setup: (c) => { c.a = 0x27; c.b = 0; } });
+    const c3 = makeUlaCpu([0xd3, 0xfe], { t0: 14455, setup: (c) => { c.a = 0x00; c.b = 0x34; } });
     expect(c3.cpu.step()).toBe(13);
   });
 
   it('OUT (40FE),A — C:1,C:3: 6 + 5 = 11 wait → 24', () => {
-    const { cpu } = makeUlaCpu([0xd3, 0xfe], { t0: 14328, setup: (c) => { c.a = 0x27; c.b = 0x40; } });
+    const { cpu } = makeUlaCpu([0xd3, 0xfe], { t0: 14328, setup: (c) => { c.a = 0x40; } });
     expect(cpu.step()).toBe(13 + 11);
   });
 
   it('IN A,(40FF) — C:1,C:1,C:1,C:1: 6+5+4+3 = 18 wait → 31; value 0xFF (never floats)', () => {
     const { cpu } = makeUlaCpu([0xdb, 0xff], {
       t0: 14328,
-      setup: (c, _bus, ula) => { c.b = 0x40; ula.screenFetchByte = null; },
+      setup: (c, _bus, ula) => { c.a = 0x40; ula.screenFetchByte = null; },
     });
     expect(cpu.step()).toBe(13 + 18);
     expect(cpu.a).toBe(0xff);
@@ -359,7 +359,7 @@ describe('I/O contention end-to-end (IN/OUT (n),A = pc:4, pc+1:3, IO → transfe
   it('IN A,(FF) — N:4: no wait even at peak contention → 13', () => {
     const { cpu } = makeUlaCpu([0xdb, 0xff], {
       t0: 14328,
-      setup: (c, _bus, ula) => { c.b = 0; ula.screenFetchByte = null; },
+      setup: (c, _bus, ula) => { c.a = 0x00; ula.screenFetchByte = null; },
     });
     expect(cpu.step()).toBe(13); // IO @ 14335 (rel 0) — the N:4 pattern never contends
     expect(cpu.a).toBe(0xff);
@@ -571,9 +571,9 @@ describe('access table vs handler T-costs (known FAQ discrepancies)', () => {
   it('IN A,(n) / OUT (n),A: FAQ row sums 11 T, handlers cost 13 T (documented)', () => {
     expect(rowT(MAIN_TABLE[0xdb]!)).toBe(11); // pc:4, pc+1:3, IO
     expect(rowT(MAIN_TABLE[0xd3]!)).toBe(11);
-    const o = makeUlaCpu([0xd3, 0xfe], { setup: (c) => { c.b = 0; } });
+    const o = makeUlaCpu([0xd3, 0xfe], { setup: (c) => { c.a = 0x00; } });
     expect(o.cpu.step()).toBe(13);
-    const i = makeUlaCpu([0xdb, 0xfe], { setup: (c) => { c.b = 0; } });
+    const i = makeUlaCpu([0xdb, 0xfe], { setup: (c) => { c.a = 0x00; } });
     expect(i.cpu.step()).toBe(13);
   });
 

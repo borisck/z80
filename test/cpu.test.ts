@@ -455,12 +455,17 @@ describe('exchanges and misc', () => {
 });
 
 describe('I/O', () => {
-  it('OUT (n),A / IN A,(n) — port address is (B<<8)|n, 13 T', () => {
+  it('OUT (n),A / IN A,(n) — accumulator drives A8-A15, 13 T', () => {
+    // Z80 CPU manual: for OUT (n),A and IN A,(n) the accumulator is placed on
+    // the high-order address lines A8-A15; B is only used by the
+    // register-indirect IN/OUT (C),r and the block-transfer instructions.
+    // This is what makes Spectrum keyboard row select work: LD A,<row>;
+    // IN A,(0xFE) accesses port <row>FE.
     const out = run([0xd3, 0x56], { setup: (c) => { c.b = 0x34; c.a = 0x7b; } });
-    expect(out.cpu.outLog).toEqual([[0x3456, 0x7b]]);
+    expect(out.cpu.outLog).toEqual([[0x7b56, 0x7b]]); // B = 0x34 must be ignored
     expect(out.t).toBe(13);
-    const inn = run([0xdb, 0x56], { setup: (c) => { c.b = 0x34; c.ports.set(0x3456, 0xa5); } });
-    expect(inn.cpu.a).toBe(0xa5);
+    const inn = run([0xdb, 0x56], { setup: (c) => { c.b = 0x34; c.a = 0x7b; c.ports.set(0x7b56, 0xa5); } });
+    expect(inn.cpu.a).toBe(0xa5); // A is the port high byte before being overwritten
     expect(inn.t).toBe(13);
   });
 

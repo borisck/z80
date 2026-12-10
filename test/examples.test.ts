@@ -70,7 +70,7 @@ describe('example library', () => {
       0x5a, 0x38, 0x30, 0x21, 0x0d, 0x0a, //       Z 8 0 ! CR LF
     ];
     expect(out).toEqual(expected);
-    // Every write went to the console port (B stayed 0 → address 0x0001).
+    // Every write went to the console port (OUT (C),A with BC = 1 → 0x0001).
     for (const [addr] of cpu.outLog) expect(addr).toBe(CONSOLE_PORT);
   });
 
