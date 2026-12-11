@@ -54,6 +54,10 @@ import type { RangeEntry } from './disasm';
 import { EXAMPLES, CONSOLE_PORT } from './examples';
 import { regRows, regBytes, regHighlights, renderRegistersHtml } from './ui/registers';
 import { renderMiscHtml } from './ui/misc';
+import { createMachine, listMachines } from './machines/machine';
+import type { MachineHost } from './machines/machine';
+import { Machine48, FRAME_W, FRAME_H } from './machines/zxspectrum/machine48';
+import { KEY_MAP, CAPS_SHIFT } from './machines/zxspectrum/keyboard';
 
 // ---- DOM ----------------------------------------------------------------------
 
@@ -522,6 +526,7 @@ examplesEl.addEventListener('change', () => {
 // neither key types into #source, so editing is unaffected. IME composition
 // and modifier combos (Ctrl+F5 hard-reload & friends) are left alone.
 window.addEventListener('keydown', (ev) => {
+  if (machineRunning) return; // machine mode owns the keyboard (M12.1)
   if (ev.isComposing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
   if (ev.key === 'F5') {
     ev.preventDefault();
@@ -542,3 +547,328 @@ sourceEl.value = saved ?? STARTER;
 const matching = EXAMPLES.find((e) => e.code === sourceEl.value);
 examplesEl.value = matching?.name ?? '';
 loadProgram();
+
+// ---- M12.1: machine mode (ZX Spectrum 48K) ------------------------------------------
+//
+// The machine dropdown switches the UI between the debugger (default — the
+// wiring above, untouched) and the registered machines. Machine mode owns the
+// window: the screen pane replaces the debugger panes, the keyboard is captured
+// for the Spectrum matrix (physical-key mapping via ev.code, so SYMBOL SHIFT +
+// a key sends the key's *unshifted* matrix position), and the beeper's
+// (T, level) transitions drive a Web Audio square wave. The debugger's CPU,
+// source and panes are never created or touched while a machine runs;
+// switching back to the debugger restores it exactly as it was.
+
+const machinesEl = req<HTMLSelectElement>('#machines');
+const romFileEl = req<HTMLInputElement>('#rom-file');
+const btnMachineResetEl = req<HTMLButtonElement>('#btn-machine-reset');
+const canvasEl = req<HTMLCanvasElement>('#spectrum-canvas');
+const screenCtx = canvasEl.getContext('2d');
+if (!screenCtx) throw new Error('UI wiring: canvas 2d context unavailable');
+
+// The canvas size comes from the machine module (single source of truth), so
+// the HTML attributes can never drift from the composite it emits.
+canvasEl.width = FRAME_W;
+canvasEl.height = FRAME_H;
+
+/** The running machine (zx-48k), or null in debugger mode. */
+let machine: Machine48 | null = null;
+/** rAF handle of the run loop (cancelled when it stops). */
+let rafId = 0;
+/** True while the machine run loop is active. */
+let machineRunning = false;
+/** The T-state the run loop chases; real-time pacing at 3.5 MHz. */
+let targetT = 0;
+/** performance.now() of the last run-loop tick. */
+let lastTickAt = 0;
+/** Frames emitted since (re)entering machine mode (status readout). */
+let frameCount = 0;
+/** Last status refresh (the readout updates ~2×/s, not per tick). */
+let lastStatusAt = 0;
+
+// ---- palette + frame blit ----------------------------------------------------------------
+
+// Spectrum colour encoding: index bits 0-2 are the BGR field (bit0 blue,
+// bit1 red, bit2 green — the same encoding as the attribute's ink/paper
+// fields); +8 = bright. Normal colours light a channel to 0xD7, bright to
+// 0xFF; bright black stays black (index 8). A UI palette choice — the real
+// colours came off a CRT.
+const PALETTE32 = new Uint32Array(16);
+for (let v = 0; v < 16; v++) {
+  const level = v >= 8 ? 0xff : 0xd7;
+  const base = v & 7;
+  const r = base & 2 ? level : 0;
+  const g = base & 4 ? level : 0;
+  const b = base & 1 ? level : 0;
+  // Little-endian RGBA packing (every supported platform is LE): 0xAABBGGRR.
+  PALETTE32[v] = (0xff << 24) | (b << 16) | (g << 8) | r;
+}
+
+/** Reused frame buffer: palette indices → RGBA, then one putImageData. */
+const frameImage = screenCtx.createImageData(FRAME_W, FRAME_H);
+const framePx = new Uint32Array(frameImage.data.buffer);
+
+/** MachineHost: frames land on the canvas, status lines in the header. */
+const machineHost: MachineHost = {
+  putFrame(pixels, width, height) {
+    if (width !== FRAME_W || height !== FRAME_H) return; // only the 48K composite so far
+    for (let i = 0; i < pixels.length; i++) framePx[i] = PALETTE32[pixels[i]! & 15]!;
+    screenCtx.putImageData(frameImage, 0, 0);
+    frameCount++;
+  },
+  setStatus(text) {
+    statusEl.textContent = text;
+  },
+};
+
+// ---- beeper → Web Audio ---------------------------------------------------------------------
+
+// The machine captures (T, level) speaker transitions; sound is the UI's job
+// (M12.1). Each drained batch sets the oscillator to the batch's mean toggle
+// rate (1 / (2 × mean ΔT), clamped to an audible range) — steady tones and
+// slow sweeps come out right; per-transition scheduling is the
+// sample-accurate-audio milestone's business. No transitions for a quarter
+// second means the level is stuck = silence. The AudioContext is created
+// lazily on a user gesture (browser autoplay policy): the canvas click or the
+// ROM/reset buttons.
+const CPU_CLOCK = 3_500_000; // 48K: 3.5 MHz
+const SILENCE_T = CPU_CLOCK / 4; // 0.25 s without a transition → silence
+const BEEP_GAIN = 0.12;
+
+let audioCtx: AudioContext | null = null;
+let oscNode: OscillatorNode | null = null;
+let gainNode: GainNode | null = null;
+/** Absolute T of the last two speaker transitions (frequency estimate). */
+let prevToggleT = -1;
+let lastToggleT = -1;
+/** True while a tone is audible (drives the stuck-level silence check). */
+let toneOn = false;
+
+function ensureAudio(): void {
+  if (audioCtx) {
+    if (audioCtx.state === 'suspended') void audioCtx.resume();
+    return;
+  }
+  audioCtx = new AudioContext();
+  gainNode = audioCtx.createGain();
+  gainNode.gain.value = 0;
+  oscNode = audioCtx.createOscillator();
+  oscNode.type = 'square';
+  oscNode.connect(gainNode);
+  gainNode.connect(audioCtx.destination);
+  oscNode.start();
+}
+
+/** Drain the beeper log into the oscillator (called every run-loop tick). */
+function feedBeeper(): void {
+  if (!machine) return;
+  const transitions = machine.beeper.drainTransitions();
+  if (transitions.length > 0) {
+    const first = transitions[0]!;
+    const last = transitions[transitions.length - 1]!;
+    if (transitions.length > 1) prevToggleT = first.t;
+    lastToggleT = last.t;
+    if (!audioCtx) ensureAudio();
+    if (oscNode && gainNode) {
+      // Mean period across the batch; a lone transition falls back to the
+      // previous batch's pair, or 1 kHz when there is no history at all.
+      const meanDt = transitions.length > 1
+        ? (last.t - first.t) / (transitions.length - 1)
+        : (prevToggleT >= 0 ? last.t - prevToggleT : 0);
+      const freq = meanDt > 0 ? CPU_CLOCK / (2 * meanDt) : 1000;
+      oscNode.frequency.value = Math.min(5000, Math.max(30, freq));
+      gainNode.gain.value = BEEP_GAIN;
+      toneOn = true;
+    }
+    return;
+  }
+  // Nothing new: a level stuck for SILENCE_T is silence, not a tone.
+  if (toneOn && gainNode && machine.cpu.tStates - lastToggleT > SILENCE_T) {
+    gainNode.gain.value = 0;
+    toneOn = false;
+  }
+}
+
+// ---- keyboard capture -------------------------------------------------------------------------
+
+// Physical-key mapping (ev.code first): with SYMBOL SHIFT held, ev.key is the
+// *shifted* character ("!"), which has no matrix position — ev.code (Digit1)
+// does. Digits/letters/Enter/Space/Shift/CapsLock cover the whole matrix;
+// anything else falls back to ev.key. CapsLock is a PC toggle, not a Spectrum
+// momentary key: each press latches CAPS SHIFT down (or up), so caps actually
+// works on a PC keyboard — a UI mapping choice; the matrix semantics stay the
+// machine's (Keyboard48).
+let capsOn = false;
+
+function domKeyToMapKey(ev: KeyboardEvent): string {
+  const code = ev.code;
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3).toLowerCase();
+  if (code === 'Enter') return 'enter';
+  if (code === 'Space') return ' ';
+  if (code === 'ShiftLeft' || code === 'ShiftRight') return 'shift';
+  if (code === 'CapsLock') return 'capslock';
+  return ev.key.toLowerCase();
+}
+
+/** Is the event destined for a form control? Typing there wins over the matrix. */
+function isFormTarget(ev: KeyboardEvent): boolean {
+  const el = ev.target as HTMLElement | null;
+  return !!el && /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName);
+}
+
+window.addEventListener('keydown', (ev) => {
+  if (!machineRunning || !machine) return;
+  if (ev.isComposing || isFormTarget(ev)) return;
+  const k = domKeyToMapKey(ev);
+  if (k === 'capslock') {
+    ev.preventDefault();
+    if (!ev.repeat) {
+      capsOn = !capsOn;
+      machine.keyboard.setKey(CAPS_SHIFT.row, CAPS_SHIFT.col, capsOn);
+    }
+    return;
+  }
+  const map = KEY_MAP[k];
+  if (!map) return;
+  ev.preventDefault(); // no page scroll on Space & friends
+  machine.keyboard.setKey(map.row, map.col, true);
+});
+
+window.addEventListener('keyup', (ev) => {
+  if (!machineRunning || !machine) return;
+  const k = domKeyToMapKey(ev);
+  if (k === 'capslock') return; // toggle state, not momentary
+  const map = KEY_MAP[k];
+  if (!map) return;
+  machine.keyboard.setKey(map.row, map.col, false);
+});
+
+// Losing focus mid-press would stick keys down (the keyup never arrives):
+// release everything.
+window.addEventListener('blur', () => {
+  machine?.keyboard.releaseAll();
+  capsOn = false;
+});
+
+// ---- run loop ------------------------------------------------------------------------------------
+
+// Real-time pacing: each rAF tick advances the target by the elapsed wall
+// time × 3.5 MHz, capped at 100 ms of catch-up so a backgrounded tab doesn't
+// burst on return. Frames are emitted synchronously from the machine (frame
+// wrap → onFrame → putFrame) as the loop crosses frame boundaries, and the
+// beeper log is drained into the oscillator every tick.
+function machineTick(now: number): void {
+  if (!machineRunning || !machine) return;
+  rafId = requestAnimationFrame(machineTick);
+  const dtMs = Math.min(100, now - lastTickAt);
+  lastTickAt = now;
+  targetT += Math.round((dtMs / 1000) * CPU_CLOCK);
+  machine.runToTStates(targetT);
+  feedBeeper();
+  if (now - lastStatusAt > 500) {
+    lastStatusAt = now;
+    statusEl.textContent =
+      `zx-48k · T ${machine.cpu.tStates} · frame ${frameCount} · border ${machine.border}`;
+  }
+}
+
+// ---- mode switching ---------------------------------------------------------------------------------
+
+/** Stop the run loop and silence the machine (idempotent). */
+function stopMachine(): void {
+  machineRunning = false;
+  cancelAnimationFrame(rafId);
+  if (machine) machine.keyboard.releaseAll();
+  machine = null;
+  capsOn = false;
+  if (gainNode) { gainNode.gain.value = 0; toneOn = false; }
+  prevToggleT = -1;
+  lastToggleT = -1;
+}
+
+/** Re-sync the run loop + audio after a machine reset (its T-counter is 0 again). */
+function resetMachineTiming(): void {
+  targetT = 0;
+  lastTickAt = performance.now();
+  prevToggleT = -1;
+  lastToggleT = -1;
+  toneOn = false;
+  if (gainNode) gainNode.gain.value = 0;
+}
+
+function setMachineMode(id: string): void {
+  stopMachine();
+  document.body.classList.toggle('machine-mode', id !== 'z80-flat');
+  if (id === 'z80-flat') {
+    // Debugger mode: everything above keeps running exactly as before; clear
+    // the status line so no stale machine readout lingers.
+    statusEl.textContent = '';
+    return;
+  }
+  const m = createMachine(id, machineHost);
+  if (!(m instanceof Machine48)) {
+    statusEl.textContent = `no machine UI for ${id} yet`;
+    machinesEl.value = 'z80-flat';
+    document.body.classList.remove('machine-mode');
+    return;
+  }
+  machine = m;
+  machineRunning = true;
+  frameCount = 0;
+  lastStatusAt = 0;
+  resetMachineTiming();
+  rafId = requestAnimationFrame(machineTick);
+}
+
+// ---- ROM slot (user-supplied; nothing bundled) --------------------------------------------------------
+
+romFileEl.addEventListener('change', () => {
+  const file = romFileEl.files?.[0];
+  const m = machine; // captured: the async closure outlives the null check
+  if (!file || !m) return;
+  ensureAudio(); // user gesture: unlock audio for the beeper
+  void file.arrayBuffer().then((buf) => {
+    const bytes = new Uint8Array(buf);
+    if (m.loadRom(bytes)) {
+      resetMachineTiming();
+      statusEl.textContent = `ROM "${file.name}" loaded — ${bytes.length} bytes`;
+    } else {
+      statusEl.textContent = 'not loaded: a 48K ROM is exactly 16384 bytes';
+    }
+    romFileEl.value = ''; // allow re-picking the same file
+    canvasEl.focus();     // typing goes straight to the machine
+  });
+});
+
+btnMachineResetEl.addEventListener('click', () => {
+  if (!machine) return;
+  ensureAudio();
+  machine.reset();
+  resetMachineTiming();
+  statusEl.textContent = 'machine reset';
+  canvasEl.focus();
+});
+
+// The canvas click unlocks audio (autoplay policy) and takes focus, so the
+// keyboard capture has an obvious home.
+canvasEl.addEventListener('click', () => {
+  ensureAudio();
+  canvasEl.focus();
+});
+
+// ---- boot --------------------------------------------------------------------------------------------
+
+// Machine dropdown: every registered machine; the debugger stays the default,
+// so page load behaves exactly as it did before M12.1 (no machine is created).
+function initMachines(): void {
+  for (const m of listMachines()) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.name;
+    machinesEl.appendChild(opt);
+  }
+  machinesEl.value = 'z80-flat';
+}
+machinesEl.addEventListener('change', () => setMachineMode(machinesEl.value));
+initMachines();

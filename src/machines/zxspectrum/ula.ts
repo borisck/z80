@@ -23,9 +23,9 @@
 //     the memory-style delay for the *current* (already-advanced) absolute T
 //     and then advances n; an "N:n" step only advances.
 //   - Floating bus: a read of an unmapped port returns the ULA's current
-//     fetch byte while the ULA fetches screen data, 0xFF otherwise (the plan
-//     describes a "mixture of 0xFF and screen/attribute bytes"; the exact
-//     bit-level mix is a research item — see floatingRead()).
+//     fetch byte while the ULA fetches screen data, 0xFF otherwise. The exact
+//     fetch schedule is resolved (research item #1): see Screen48.ulaBusByte —
+//     the M12.1 machine supplies it through the screenFetchByte hook.
 //   - Early/late variant (FAQ, May 2004 note): "Some machines use the timings
 //     given in this FAQ, while others are one T state later for all timings"
 //     — the `late` variant shifts every ULA event (INT assertion included)
@@ -38,9 +38,10 @@
 // fixed width would lose interrupts for long interrupt-disabled sequences,
 // which never happens on the real machine.
 //
-// NOT in M11.1 (later milestones): the real display-fetch address schedule,
-// framebuffer/border output and flash (M12); 128K/+2/+3 timing (different
-// frame length, contention origin 14361/14365); the snow bug; keyboard/EAR.
+// NOT in this engine (wired by the M12.1 machine around it): the real
+// display-fetch schedule (supplied via the screenFetchByte hook — Screen48),
+// framebuffer/border output and flash, 128K/+2/+3 timing (different frame
+// length, contention origin 14361/14365); the snow bug; keyboard/EAR.
 
 /** T-states per frame: 312 lines × 224. */
 export const FRAME_T = 69888;
@@ -75,7 +76,10 @@ export class UlaTiming {
   /**
    * Source of the byte the ULA is fetching, used for the floating bus. Called
    * only while the ULA fetches screen data (a contention window); returns the
-   * fetch byte (the machine may replace it with the real M12 fetch schedule).
+   * fetch byte. The M12.1 machine replaces this with the real fetch schedule
+   * (`Screen48.ulaBusByte` — phases 0-3 fetch pixel/attribute bytes, phases
+   * 4-7 hold the last one, per the resolved research item #1). The default
+   * below is a deterministic placeholder for standalone UlaTiming tests.
    * Set to null to disable floating-bus reads entirely (always 0xFF).
    */
   screenFetchByte: ((t: number) => number) | null = (t) => this.placeholderFetchByte(t);
@@ -201,11 +205,12 @@ export class UlaTiming {
 
   /**
    * Value a read of an *unmapped* port returns at absolute T. While the ULA
-   * fetches screen data this is its current fetch byte (the plan's "mixture
-   * of 0xFF and screen/attribute bytes" — the exact bit-level mix is a
-   * research item; M11.1 returns the fetch byte itself, documented as an
-   * approximation), 0xFF otherwise. Ports whose high byte is 0x40-0x7F never
-   * float (the address is decoded/treated as a contended memory access).
+   * fetches screen data this is its current fetch byte (the resolved fetch
+   * schedule — see Screen48.ulaBusByte), 0xFF otherwise. Ports whose high
+   * byte is 0x40-0x7F never float in this model: an M11.1 simplification
+   * ("decoded as contended memory"). NOTE — sources diverge here: zx-rustrum
+   * (hardware-verified) floats *every* odd port, jsspeccy2 has no floating
+   * bus at all; verifying this edge against hardware traces is M12.2.
    * The machine consults this only for ports no device claims.
    */
   floatingRead(port: number, t: number): number {
@@ -216,10 +221,11 @@ export class UlaTiming {
   }
 
   /**
-   * Deterministic placeholder for the ULA's fetch byte (M11.1): one "byte"
-   * per 2 T of the screen window — the ULA fetches 64 bytes (32 display +
-   * 32 attribute) per 128-T line — cycling 0x00-0xFF. The real fetch-address
-   * schedule (screen hole, mid-frame page switches, attributes) is M12.
+   * Deterministic placeholder for the ULA's fetch byte (M11.1 default, kept
+   * for standalone UlaTiming tests): one "byte" per 2 T of the screen window —
+   * the ULA fetches 64 bytes (32 display + 32 attribute) per 128-T line —
+   * cycling 0x00-0xFF. The M12.1 machine replaces this hook with the real
+   * fetch schedule (Screen48.ulaBusByte); this remains only as a fallback.
    */
   private placeholderFetchByte(t: number): number {
     const ft = this.frameT(t);

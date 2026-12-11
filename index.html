@@ -143,20 +143,51 @@
   .mrow .dis { color: var(--dim); flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .mrow.executed .dis { color: var(--fg); }
   .hint { padding: 6px 12px; color: var(--dim); font-size: 11px; border-top: 1px solid var(--line); }
+
+  /* M12.1 machine mode: the machine dropdown toggles body.machine-mode, which
+     swaps the debugger panes for the machine's screen pane. The debugger's
+     own wiring is untouched — in debugger mode none of these rules apply. */
+  #machine-controls, #screen-pane { display: none; }
+  body.machine-mode .debugger-only { display: none; }
+  body.machine-mode #machine-controls { display: flex; align-items: center; gap: 8px; }
+  body.machine-mode #screen-pane { display: flex; }
+  body.machine-mode main { grid-template-columns: 1fr; }
+  #machine-controls .lab { color: var(--dim); font-size: 12px; }
+  #rom-file {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; font: inherit; max-width: 300px;
+  }
+  #rom-file:hover { border-color: var(--accent); }
+  #screen-pane .screen-wrap {
+    flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    padding: 16px; overflow: auto;
+  }
+  #spectrum-canvas {
+    image-rendering: pixelated; /* crisp 288×224 → any integer-ish scale */
+    width: 100%; max-width: 1152px; height: auto; /* 4× native at most */
+    background: #000; outline: none; border-radius: 4px;
+  }
+  #spectrum-canvas:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
 </style>
 </head>
 <body>
 <header>
   <h1>Z80 Step-by-Step</h1>
-  <button id="btn-assemble" class="primary">Assemble</button>
-  <button id="btn-reset">Reset</button>
-  <button id="btn-step">Step</button>
-  <button id="btn-run">Run</button>
-  <select id="examples" aria-label="Load a built-in example" title="Load a built-in example"></select>
+  <button id="btn-assemble" class="primary debugger-only">Assemble</button>
+  <button id="btn-reset" class="debugger-only">Reset</button>
+  <button id="btn-step" class="debugger-only">Step</button>
+  <button id="btn-run" class="debugger-only">Run</button>
+  <select id="examples" class="debugger-only" aria-label="Load a built-in example" title="Load a built-in example"></select>
+  <select id="machines" aria-label="Machine" title="Select the machine to run"></select>
+  <span id="machine-controls">
+    <span class="lab">ROM (16 KB):</span>
+    <input type="file" id="rom-file" accept=".rom,.bin" title="Load a user-supplied 48K ROM (16384 bytes)">
+    <button id="btn-machine-reset">Reset</button>
+  </span>
   <span id="status"></span>
 </header>
 <main>
-  <section id="src-pane">
+  <section id="src-pane" class="debugger-only">
     <h2>Assembly Source</h2>
     <div id="source-wrap">
       <pre id="source-hl" aria-hidden="true"></pre>
@@ -168,7 +199,7 @@
       <div id="console"></div>
     </div>
   </section>
-  <section id="cpu-pane">
+  <section id="cpu-pane" class="debugger-only">
     <h2>CPU State</h2>
     <div class="body">
       <table id="registers"></table>
@@ -176,10 +207,18 @@
       <div id="misc"></div>
     </div>
   </section>
-  <section id="mem-pane">
+  <section id="mem-pane" class="debugger-only">
     <h2>Memory &amp; Disassembly</h2>
     <div class="body" id="mem-view"></div>
     <div class="hint">Click a row to toggle a breakpoint · F5 = run · F11 = step · the window follows PC</div>
+  </section>
+  <section id="screen-pane">
+    <h2>ZX Spectrum 48K</h2>
+    <div class="screen-wrap">
+      <canvas id="spectrum-canvas" width="288" height="224" tabindex="0"
+              aria-label="ZX Spectrum screen — click it, then type to use the machine keyboard"></canvas>
+    </div>
+    <div class="hint">Click the screen to focus it, then type · Shift = SYMBOL SHIFT · load a 16 KB ROM above (none bundled) · the border shows the FE latch</div>
   </section>
 </main>
 <script type="module" src="/dist/bundle.js"></script>

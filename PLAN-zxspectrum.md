@@ -467,11 +467,47 @@ to the T-state; interrupt-driven frame counting is exact.
 
 ### M12 — 48K machine: screen, keyboard, beeper, ROM (the visible milestone)
 
-- [ ] **M12.1 — implement.** `machine48.ts`: fixed map (ROM 0x0000–0x3FFF, RAM
+- [x] **M12.1 — implement.** `machine48.ts`: fixed map (ROM 0x0000–0x3FFF, RAM
       0x4000–0xFFFF), ULA display fetch schedule → framebuffer (attributes,
       flash every 16 frames, border from FE latch at the right T), screen pane +
       keyboard capture + beeper audio in the UI, ROM slot (user-supplied file or
       stub; nothing bundled), machine dropdown.
+      *Result:* engine in `src/machines/zxspectrum/` — `memory.ts` (Mem48K,
+      ROM slot, zeroed-RAM reset), `rom.ts` (stub: `LD A,07 / OUT (FE),A / DI /
+      JR $` — white border proves "running"; nothing copyrighted bundled),
+      `keyboard.ts` (matrix *state* decode with ghost-key AND semantics, EAR
+      bit, `|0xA0`, D5/D7=1), `beeper.ts` ((T, level) transition log, drained
+      by the UI), `screen.ts` (fetch-driven renderer per the resolved research
+      above — cell painted when its attribute phase completes the pair, so
+      mid-frame writes land at the beam's position; flash = 5-bit phase, swap
+      on `&0x10`; `ulaBusByte` = floating-bus source incl. idle bus-hold),
+      `machine48.ts` (Bus48 port decode: any even port = ULA, OUT even latches
+      border/MIC/speaker at the access T, IN even = keyboard, IN odd = floating
+      bus; `runToTStates` = serviceInt → step → renderUpTo; frame composite =
+      288×224 with 16px FE-latched border → `host.putFrame`). UI: machine
+      dropdown (default `z80-flat` = debugger, untouched — F5/F11 handler gains
+      a `machineRunning` guard only), screen pane canvas (`image-rendering:
+      pixelated`, palette 0-7 = BGR ink order, bright 0xD7→0xFF, bright black
+      = black), physical-key keyboard capture via `ev.code` (SYMBOL SHIFT + key
+      sends the *unshifted* position; CapsLock = latched toggle, documented UX
+      deviation; blur → releaseAll), Web Audio square-wave beeper (batch-mean
+      frequency, 0.25s stuck-level silence, lazy AudioContext on gesture),
+      ROM file input (16384 bytes or rejected). 32 new spec-anchor tests
+      (`test/machine48.test.ts`): boot/frames/border composite, address
+      bijections, per-phase fetch bytes + idle bus-hold, mid-frame write
+      visibility both sides of the fetch, flash 16/32-frame timing, matrix
+      decode incl. cross-row AND ghost, FE latch + odd-OUT ignored, beeper
+      transition capture, level-triggered INT acceptance (IM1 → 0x0038 vector),
+      ROM slot size/reset/persist, floating-bus wiring. First run 27/32 — all
+      five failures were test-anchor authoring mistakes, no engine defects:
+      last pixel byte is 0x57FF (not 0x57DF); 768 (not 6144) attribute
+      addresses — 8 pixel rows share one; `renderUpTo`'s exclusive target needs
+      +2 for a cell pair; paper-field bit arithmetic (0x69 = bright/ink1/paper5);
+      IM 1 vectors to the standard Z80 0x0038 (the ULA does not override it),
+      not 0x0008. Re-run green: typecheck + build + 1963 tests (1931 + 32).
+      Debugger mode untouched: page load creates no machine. Floating-bus
+      fidelity (the 0x40-0x7F question, EAR-feedback quirk) deferred to M12.2;
+      divergence documented in `ula.ts`/`machine48.ts` comments.
 - [ ] **M12.2 — test.** Matrix decoder tests (row select via high address byte,
       ghost-key AND semantics, D5/D7 = 1, D6 = EAR); flash timing; border latch;
       screen-render unit tests (fetch schedule → expected pixel/attr for sample
@@ -538,10 +574,80 @@ M12 exit (frame-time benchmark in the smoke script).
 - Open replacement ROMs (OpenZXROM/OpenSE BASIC, OpticOS): verify each license
   before bundling anything; until then the ROM slot is user-supplied only.
 
+## M12.1 research findings — ULA display fetch schedule (resolved)
+
+Cross-checked against **four independent implementations**, three of them
+hardware-verified: `RobeeeJay/zx-rustrum` (docs/timing.md + src/machine.rs,
+hardware-verified via HALT2INT), `antirez/ZOT` (spectrum-specs/ula_video.md +
+floating_bus.md, clean-room), `freecores/zx_ula` FPGA Verilog (ula.v), and
+`rustzx` (src/utils/screen.rs). All four agree on the schedule below.
+
+**Frame anchor.** First display fetch at frameT **14335** (zx-rustrum
+`first_pixel_t`, hardware-verified); the first byte is *displayed* at 14336
+(= 64 × 224, the FAQ reference). M11 already uses 14335 as the contention
+origin (`FIRST_CONTENTION_T`), so the fetch window and the contention window
+share the same anchor — no new constant needed.
+
+**Per-line fetch schedule** (each of the 192 screen lines; `rel = frameT −
+14335 − 224·line`, 0..223 within the line):
+- `rel < 128`: display fetch window. `group = rel >> 3` (0..15),
+  `phase = rel & 7`.
+- `group g` fetches the two adjacent character columns `2g` and `2g+1`:
+  - phase 0 → pixel byte of column `2g`
+  - phase 1 → attribute byte of column `2g`
+  - phase 2 → pixel byte of column `2g+1`
+  - phase 3 → attribute byte of column `2g+1`
+  - phase 4..7 → idle; the bus **holds the last fetched byte** (zx-rustrum,
+    hardware-verified) — not 0xFF (ZOT's simplification). This is the "screen
+    hole" phase: the ULA drives the bus with the attribute it just fetched.
+- 16 groups × 2 pixel bytes = 32 pixel bytes = 256 px; × 2 attribute bytes =
+  32 attribute fetches per line. Attributes are re-fetched on **every** line
+  (the FPGA Verilog's per-scanline re-fetch is the accurate model for the bus;
+  the "once per character row" figure only changes how many times the *same*
+  attribute is read, not the rendered image).
+- `rel ≥ 128`: border/retrace, no fetch, bus floats to 0xFF.
+
+**Addresses** (y = line 0..191, x = column byte 0..31):
+- pixel: `0x4000 | ((y & 0xC0) << 5) | ((y & 7) << 8) | (((y >> 3) & 7) << 5) | x`
+- attribute: `0x5800 + (y >> 3) * 32 + x`
+- Pixel bit within byte: `7 − (px & 7)` (bit 7 = leftmost).
+
+**Attribute byte:** bit7 flash, bit6 bright, bits5-3 paper, bits2-0 ink.
+Bright applies to **both** ink and paper (Verilog `{AttrOut[6],AttrOut[2:0]}` /
+`{AttrOut[6],AttrOut[5:3]}` + ZOT; jsspeccy2's ink-only bright is wrong).
+**Flash** XORs the cell with a counter bit that toggles every **16 frames**
+(32-frame cycle); Verilog `FlashCnt[4]`, rustzx `frame_counter % 16`, ZEsarUX
+`contador_parpadeo=16` all agree.
+
+**Port 0xFE (any even port) map** (ZOT io_ports.md, Verilog):
+- OUT: bits2-0 = border colour (8 colours, no bright); bit4 = speaker; bit3 =
+  MIC (active low, tape); bits5-7 ignored.
+- IN: bits4-0 = keyboard columns (0 = pressed); bit6 = EAR; bits5,7 = 1.
+
+**Keyboard** (ZOT keyboard.md): 8 half-rows × 5 keys, half-row selected by one
+of A8-A15 low; read ANDs the selected half-rows (ghost-key semantics), ORs
+0xA0, bit6 = EAR. Multiple low address lines read simultaneously.
+
+**"Screen hole":** the term appears in **no** source searched (ZEsarUX screen.c,
+zx2040, the FAQ, ZOT, zx-rustrum, jsspeccy2, freecores, rustzx, libspectrum,
+Chris Smith's book site via Wayback). Treated as the idle-phase bus-hold above
+(already covered); M12.2 tests the verified fetch-schedule addresses.
+
+**Floating bus during fetch** = the byte being fetched at that phase (the
+schedule above); 0xFF outside the window (idle phases hold, per above). The
+0x40-0x7F high-byte exclusion ("decoded as contended memory, never floats")
+is an **M11.1 modeling choice, not a verified fact** — sources diverge:
+zx-rustrum floats *every* odd port read (its hardware-verified
+`floating_bus()` has no address exclusion), jsspeccy2 has no floating bus at
+all. M12.1 keeps the M11.1 behavior for consistency with the tested M11
+suite; M12.2 resolves it against hardware-sourced accounts or drops it.
+
 ## Open research items (resolve during the matching milestone)
 
-1. Exact ULA display fetch schedule + "screen hole" addresses (Chris Smith,
-   *The ZX Spectrum ULA*; cross-check Fuse/ZEsarUX/Kaleidoscope) — M12.
+1. Exact ULA display fetch schedule + "screen hole" addresses — **RESOLVED in
+   M12.1** (see "M12.1 research findings" above). The "screen hole" term itself
+   could not be verified in any source and is treated as covered by the verified
+   schedule; M12.2's "screen-hole addresses" = the fetch-schedule addresses.
 2. INT hold duration and exact within-line phase; whether the 32 T figure is
    universally accepted — M11.
 3. 128K port 0x7FFD bit 3 vs the 0x4000–0x7FFF window (FAQ wording vs common
