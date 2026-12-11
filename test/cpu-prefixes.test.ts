@@ -230,15 +230,16 @@ describe('ED — transfers, neg, IM, I/R, RLD/RRD, IN/OUT (C)', () => {
 });
 
 describe('ED — block instructions', () => {
-  it('LDI — transfer, pointers move, BC--, PV = BC!=0, N reset, others preserved', () => {
+  it('LDI — transfer, pointers move, BC--, PV = BC!=0, N reset, A and others preserved', () => {
     const { cpu, t } = run([0xed, 0xa0], {
       setup: (c) => {
         c.hl = 0x2000; c.de = 0x3000; c.bc = 3;
+        c.a = 0x42; // block transfers must not touch the accumulator
         c.write8(0x2000, 0x5a);
         c.f = F_C | F_Z | F_S;
       },
     });
-    expect(cpu.a).toBe(0x5a);
+    expect(cpu.a).toBe(0x42); // LDI leaves A alone (real Z80)
     expect(cpu.read8(0x3000)).toBe(0x5a);
     expect(cpu.hl).toBe(0x2001);
     expect(cpu.de).toBe(0x3001);
@@ -251,9 +252,11 @@ describe('ED — block instructions', () => {
     const { cpu, t } = run([0xed, 0xb0], {
       setup: (c) => {
         c.hl = 0x2000; c.de = 0x3000; c.bc = 3;
+        c.a = 0x99; // the Sinclair boot clear-loop counts in A across LDIR
         c.write8(0x2000, 1); c.write8(0x2001, 2); c.write8(0x2002, 3);
       },
     });
+    expect(cpu.a).toBe(0x99); // LDIR leaves A alone (real Z80)
     expect(cpu.bc).toBe(0);
     expect(cpu.read8(0x3000)).toBe(1);
     expect(cpu.read8(0x3002)).toBe(3);

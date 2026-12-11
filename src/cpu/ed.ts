@@ -47,10 +47,14 @@ function adcSbcHl(cpu: Z80, rr: number, isSbc: boolean): number {
 // Each step performs one transfer/comparison/I-O move and updates the
 // counter + P/V flag. LDI/LDD/CPI/CPD count BC; INx/OUTx count B.
 
-/** One LDI/LDD step: A <- (HL), (DE) <- A, pointers move, BC--. */
+/**
+ * One LDI/LDD step: (DE) <- (HL), pointers move, BC--. The accumulator is
+ * NOT touched — real-Z80 semantics. The Sinclair ROM's boot clear-loop keeps
+ * its countdown in A across the LDIR; clobbering it there makes the boot
+ * routine spin forever (never clears, never returns to print the copyright).
+ */
 function ldStep(cpu: Z80, dir: number): void {
   const v = cpu.read8(cpu.hl);
-  cpu.a = v;
   cpu.write8(cpu.de, v);
   cpu.hl = (cpu.hl + dir) & 0xffff;
   cpu.de = (cpu.de + dir) & 0xffff;
