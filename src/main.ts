@@ -561,6 +561,7 @@ loadProgram();
 
 const machinesEl = req<HTMLSelectElement>('#machines');
 const romFileEl = req<HTMLInputElement>('#rom-file');
+const romNameEl = req<HTMLElement>('#rom-name');
 const btnMachineResetEl = req<HTMLButtonElement>('#btn-machine-reset');
 const canvasEl = req<HTMLCanvasElement>('#spectrum-canvas');
 const screenCtx = canvasEl.getContext('2d');
@@ -817,6 +818,7 @@ function setMachineMode(id: string): void {
   machineRunning = true;
   frameCount = 0;
   lastStatusAt = 0;
+  romNameEl.textContent = 'stub ROM'; // fresh machine boots the placeholder
   resetMachineTiming();
   rafId = requestAnimationFrame(machineTick);
 }
@@ -832,8 +834,13 @@ romFileEl.addEventListener('change', () => {
     const bytes = new Uint8Array(buf);
     if (m.loadRom(bytes)) {
       resetMachineTiming();
+      // The name persists in its own label: #status is transient (the run
+      // loop overwrites it) and the file input's value is cleared below.
+      romNameEl.textContent = file.name;
       statusEl.textContent = `ROM "${file.name}" loaded — ${bytes.length} bytes`;
     } else {
+      // Wrong size: the machine keeps running the previous image, so the
+      // label keeps showing that name; only the transient status changes.
       statusEl.textContent = 'not loaded: a 48K ROM is exactly 16384 bytes';
     }
     romFileEl.value = ''; // allow re-picking the same file
