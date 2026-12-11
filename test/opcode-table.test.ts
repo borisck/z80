@@ -300,7 +300,7 @@ describe('opcode-table — flag groups', () => {
 describe('opcode-table — DD/FD helpers', () => {
   it('INDEXED_16BIT is the documented list, all defined MAIN opcodes', () => {
     expect([...INDEXED_16BIT]).toEqual([
-      0x09, 0x19, 0x21, 0x22, 0x23, 0x29, 0x2a, 0x2b, 0x39, 0xe1, 0xe3, 0xe5, 0xf9,
+      0x09, 0x19, 0x21, 0x22, 0x23, 0x29, 0x2a, 0x2b, 0x39, 0xe1, 0xe3, 0xe5, 0xe9, 0xf9,
     ]);
     for (const op of INDEXED_16BIT) {
       expect(MAIN[op], hex(op)).not.toBeNull();
@@ -371,7 +371,10 @@ describe('opcode-table — CPU length sweep', () => {
   function setupCpu(cpu: PortedZ80, mn: string, op: number, totalLen: number): void {
     if (mn === 'RET' || mn === 'RETN' || mn === 'RETI') returnTo(cpu, ORG + totalLen);
     else if (mn === 'CALL') cpu.sp = 0x3ffe; // push lands in a known region
-    cpu.hl = op === 0xe9 ? ORG + totalLen : ORG; // JP (HL); sane (HL) target
+    // JP (HL) / JP (IX) / JP (IY): sane jump target (IX/IY under a DD/FD
+    // prefix, HL unprefixed).
+    cpu.hl = op === 0xe9 ? ORG + totalLen : ORG;
+    if (op === 0xe9) { cpu.ix = ORG + totalLen; cpu.iy = ORG + totalLen; }
   }
 
   it('every MAIN opcode consumes exactly `len` bytes', () => {

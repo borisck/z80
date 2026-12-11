@@ -888,7 +888,7 @@ function encodeInstr(
     return bad('unsupported ALU source', s);
   }
 
-  // --- JP [cc,]nn / JP (HL) ---
+  // --- JP [cc,]nn / JP (HL) / JP (IX) / JP (IY) ---
   if (mn === 'JP') {
     if (cond) {
       if (!expect(2)) return null;
@@ -902,6 +902,14 @@ function encodeInstr(
     const o = ops[0];
     if (!o) return null;
     if (o.kind === 'mem' && o.base === 'HL') return [0xe9];
+    // JP (IX) / JP (IY) — the index forms of JP (HL). The bare (IX)/(IY)
+    // memory spelling and the bare register spelling both encode; a
+    // displacement ((IX+d)) is not part of the encoding and falls through to
+    // immW's error path.
+    const idxPre = o.kind === 'mem' && o.disp === undefined && (o.base === 'IX' || o.base === 'IY')
+      ? (o.base === 'IX' ? 0xdd : 0xfd)
+      : idxPrefixOf(o);
+    if (idxPre !== null) return [idxPre, 0xe9];
     const v = immW(o);
     if (v === null) return null;
     const out = [0xc3];

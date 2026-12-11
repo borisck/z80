@@ -398,6 +398,20 @@ describe('DD/FD — indexed addressing', () => {
     expect(sp.t).toBe(10);
   });
 
+  it('JP (IX) / JP (IY) — jump through the index register, 8 T', () => {
+    // The BEEPER path (ROM 03B5) ends in DD E9 / FD E9: a regression here
+    // silently re-executes JP (HL) and derails the first keypress.
+    const ix = run([0xdd, 0xe9], { setup: (c) => { c.ix = 0x1234; c.hl = 0x0032; } });
+    expect(ix.cpu.pc).toBe(0x1234);
+    expect(ix.cpu.hl).toBe(0x0032); // HL untouched — not JP (HL)
+    expect(ix.t).toBe(8);
+
+    const iy = run([0xfd, 0xe9], { setup: (c) => { c.iy = 0x5678; c.hl = 0x0032; } });
+    expect(iy.cpu.pc).toBe(0x5678);
+    expect(iy.cpu.hl).toBe(0x0032);
+    expect(iy.t).toBe(8);
+  });
+
   it('DD CB d op — displacement precedes the op byte; shifts on (IX+d)', () => {
     const { cpu, t } = run([0xdd, 0xcb, 0x02, 0x06], {
       setup: (c) => { c.ix = 0x1000; c.write8(0x1002, 0x81); },

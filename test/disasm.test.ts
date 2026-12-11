@@ -294,7 +294,8 @@ describe('disasm — DD/FD forms', () => {
     [[0xdd, 0x26, 0x05], 'LD H,05h', 3],
     [[0xdd, 0x3e, 0x05], 'LD A,05h', 3],
     [[0xdd, 0x01, 0x34, 0x12], 'LD BC,1234h', 4],
-    [[0xdd, 0xe9], 'JP (HL)', 2], // fixed token, not (IX+d)
+    [[0xdd, 0xe9], 'JP (IX)', 2], // index-register jump, not (IX+d)
+    [[0xfd, 0xe9], 'JP (IY)', 2],
     [[0xdd, 0x76], 'NOP', 2], // timing-only NOP under the prefix, never HALT
     [[0xfd, 0x76], 'NOP', 2],
   ];
@@ -1266,9 +1267,15 @@ function mainCase(op: number, ctx?: { prefix: 0xdd | 0xfd; ix: string; disp?: nu
         parts.push(`${hx((target >> 8) & 0xff)}${hx(target & 0xff)}h`);
         break;
       }
-      case 'fixed':
-        parts.push(indexed16 && o.text === 'HL' ? ctx!.ix : o.text!);
+      case 'fixed': {
+        // Under a prefix the HL slot of JP (HL) names the index register
+        // (INDEXED_16BIT ops only — mirrors renderOperand in disasm.ts).
+        let t = o.text!;
+        if (indexed16 && t === 'HL') t = ctx!.ix;
+        else if (indexed16 && t === '(HL)') t = `(${ctx!.ix})`;
+        parts.push(t);
         break;
+      }
       case 'bit':
         throw new Error('bit operands only occur in the CB table');
     }

@@ -2,7 +2,7 @@
 // this module fetches the following opcode and:
 // - handles the DD CB / FD CB sub-prefix (shifts/bits on (IX+d)/(IY+d));
 // - re-executes 16-bit IX/IY ops (LD IX,nn / LD (nn),IX / LD IX,(nn) /
-//   ADD IX,rr / INC / DEC / EX (SP) / PUSH / POP / LD SP);
+//   ADD IX,rr / INC / DEC / EX (SP) / PUSH / POP / JP (IX) / LD SP);
 // - re-runs the main-table handler for the LD/ALU/INC/DEC/LD n groups with
 //   register-code 6 remapped to (IX+d)/(IY+d);
 // - delegates everything else to execMain unchanged.
@@ -150,6 +150,9 @@ export function execIndexed(cpu: Z80, prefix: 0xdd | 0xfd): number {
     case 0xe5: // PUSH IX
       cpu.push(getIdx());
       return 15;
+    case 0xe9: // JP (IX) / JP (IY) — jump through the index register (8 T)
+      cpu.pc = getIdx();
+      return 8;
     case 0xf9: // LD SP,IX
       cpu.sp = getIdx();
       return 10;

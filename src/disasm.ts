@@ -372,9 +372,12 @@ function renderOperand(op: Operand, d: Decoded, ctx: RenderCtx, nextByte: () => 
       return op.addr ? addrText(ctx, target) : hex16(target);
     }
     case 'fixed':
-      // Under a DD/FD prefix the HL slot of EX (SP),… / LD SP,… names the
-      // index register (INDEXED_16BIT ops only — see module header).
-      if (ctx.indexed16 && op.text === 'HL') return idxName;
+      // Under a DD/FD prefix the HL slot of EX (SP),… / LD SP,… / JP (…)
+      // names the index register (INDEXED_16BIT ops only — see module header).
+      if (ctx.indexed16) {
+        if (op.text === 'HL') return idxName;
+        if (op.text === '(HL)') return `(${idxName})`;
+      }
       return op.text ?? '?';
   }
 }
