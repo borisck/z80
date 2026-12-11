@@ -206,16 +206,18 @@ export class UlaTiming {
   /**
    * Value a read of an *unmapped* port returns at absolute T. While the ULA
    * fetches screen data this is its current fetch byte (the resolved fetch
-   * schedule — see Screen48.ulaBusByte), 0xFF otherwise. Ports whose high
-   * byte is 0x40-0x7F never float in this model: an M11.1 simplification
-   * ("decoded as contended memory"). NOTE — sources diverge here: zx-rustrum
-   * (hardware-verified) floats *every* odd port, jsspeccy2 has no floating
-   * bus at all; verifying this edge against hardware traces is M12.2.
-   * The machine consults this only for ports no device claims.
+   * schedule — see Screen48.ulaBusByte), 0xFF otherwise. Every odd port
+   * floats alike — no port argument: the M11.1 "high byte 0x40-0x7F never
+   * floats" exclusion is dropped in M12.2. The hardware-sourced accounts all
+   * agree: zx-rustrum's hardware-verified `floating_bus()` takes no port at
+   * all, Ast Moore's floating-bus guide (tested on real hardware) reads
+   * 0x40FF and notes the MSB "is not particularly important", and the c.s.s.
+   * FAQ describes the 0x40-0x7F effect as the ULA introducing a *delay* —
+   * the high byte only changes the contention timing (the C:1,C:1,C:1,C:1
+   * I/O pattern, pinned in ioWaits), never the bus value. The machine
+   * consults this only for ports no device claims.
    */
-  floatingRead(port: number, t: number): number {
-    const p = port & 0xffff;
-    if ((p >> 8) >= 0x40 && (p >> 8) <= 0x7f) return 0xff;
+  floatingRead(t: number): number {
     if (!this.isScreenFetch(t)) return 0xff;
     return this.screenFetchByte ? this.screenFetchByte(t) & 0xff : 0xff;
   }

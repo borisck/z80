@@ -12,8 +12,9 @@
 //     high byte (bit n low → half-row n), AND of the selected rows, D5/D7 set,
 //     D6 = EAR. `IN A,(0xFE)` with no keys and EAR high reads 0xFF.
 //   - IN  (odd):  floating bus (ula.floatingRead — the ULA's fetch byte inside
-//     the display windows, 0xFF outside; the 0x40-0x7F high-byte exclusion is
-//     the M11.1 model choice flagged for M12.2 verification).
+//     the display windows, 0xFF outside; every odd port floats alike — the
+//     M11.1 0x40-0x7F exclusion is dropped in M12.2: the high byte only
+//     changes the contention timing, never the bus value; PLAN item #1).
 //   - OUT (odd):  nothing claims it.
 //
 // No intAck(): the ULA puts nothing on the bus during the interrupt-acknowledge
@@ -66,7 +67,7 @@ class Bus48 implements Bus {
   in8(port: number, _t: number): number {
     const p = port & 0xffff;
     if ((p & 1) === 0) return this.m.keyboard.read(p); // ULA decodes A0 low
-    return this.m.ula.floatingRead(p, this.m.lastAccessT);
+    return this.m.ula.floatingRead(this.m.lastAccessT);
   }
 
   out8(port: number, v: number, _t: number): void {

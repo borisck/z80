@@ -508,7 +508,7 @@ to the T-state; interrupt-driven frame counting is exact.
       Debugger mode untouched: page load creates no machine. Floating-bus
       fidelity (the 0x40-0x7F question, EAR-feedback quirk) deferred to M12.2;
       divergence documented in `ula.ts`/`machine48.ts` comments.
-- [ ] **M12.2 — test.** Matrix decoder tests (row select via high address byte,
+- [x] **M12.2 — test.** Matrix decoder tests (row select via high address byte,
       ghost-key AND semantics, D5/D7 = 1, D6 = EAR); flash timing; border latch;
       screen-render unit tests (fetch schedule → expected pixel/attr for sample
       addresses, incl. the screen-hole addresses once verified); beeper
@@ -516,7 +516,45 @@ to the T-state; interrupt-driven frame counting is exact.
       boot with a ROM (if the tester supplies one) or stub, screen output
       visible, keyboard types into a stub/monitor, beeper audible, a
       contention-sensitive demo runs at the right speed.
-- [ ] **M12.3 — fix.** Triage; re-run green.
+      *Result:* the floating-bus question is resolved — the M11.1 0x40-0x7F
+      exclusion is **dropped**: `ula.floatingRead(t)` takes no port, every odd
+      port floats the fetch byte alike, and the high byte only buys the
+      C-pattern wait (see the resolved note under "M12.1 research findings").
+      Pinning tests flipped accordingly (`ula-timing.test.ts`,
+      `machine48.test.ts`: 0x40FF/0x7FFF now float). 11 new tests
+      (`test/machine48-m12.test.ts`): the exhaustive fetch-schedule sweep — all
+      192 lines × 16 groups × 8 phases through both the floating path and the
+      render path against `mem[a] = a & 0xff`; the border 0xFF sweep (per-line
+      rel 128/160/223, frame edges, wrap); the fetch-coverage invariant (each
+      pixel address exactly once per frame, each attribute 8×); keyboard
+      row-select (all 8 half-row selectors, EAR, whole-row 0xE0, two-line
+      wire-AND ghost); and two end-to-end goldens — `IN A,(40FF)` at rel 0
+      costs the golden 31 T (13 + 18 C-pattern wait) and floats 0xA5, its
+      `00FF` twin costs 13 T (N:4) and reads the same byte. First-run failures
+      were test-anchor authoring, no engine defects: both end-to-end goldens
+      placed IN at rom offset 14328, but 1-byte NOPs advance pc by 1 per 4 T —
+      at t = 14328 the CPU is at pc 3582, mid-sled; the correct placement
+      (3582 NOPs → IN starts at T 14328, IO transfer at 14335) is documented
+      in the test header. Browser smoke (17-check Playwright script,
+      `/tmp/opencode/z80-m12-smoke/`, outside the repo; ROMs assembled with
+      the repo's own assembler per the legal note): a headless pre-check ran
+      the ROMs against the engine first and caught a beeper-ROM encoding error
+      (JR can't span its NOP sleds — the loop closes with an absolute JP);
+      the 17 browser checks then passed first run — stub boots to white border
+      (`#status` + canvas pixel + frame advance), a contention ROM reading
+      through port 47FF (inside the old exclusion) floats 0xA5 → red border
+      (the excluded model would read 0FFh → white) with cell (0,0) rendering
+      the 0xA5 pattern, keyboard Z → red / X → green via border encoding,
+      beeper ≈ 1996 Hz (179 AudioParam frequency updates, all within
+      [1900, 2100], observed through an injected param interceptor). The
+      EAR-feedback (pin-28/Issue-2/3) quirk stays deferred, as listed under
+      deferred bonuses. Re-run green: typecheck + build + 1974 tests
+      (1963 + 11).
+- [x] **M12.3 — fix.** Triage; re-run green.
+      *Result:* nothing to fix in the engine — every first-run failure (the
+      e2e sled placement above, the beeper ROM's JR range, one smoke-harness
+      absolute-target mixup) was test/harness authoring, fixed in the tests.
+      Re-run green: typecheck + build + 1974 tests + 17/17 browser checks.
 
 **Acceptance:** correct screen output (attributes, flash, border, mid-frame
 writes visible at the right position), keyboard works with matrix semantics,
@@ -636,18 +674,26 @@ Chris Smith's book site via Wayback). Treated as the idle-phase bus-hold above
 **Floating bus during fetch** = the byte being fetched at that phase (the
 schedule above); 0xFF outside the window (idle phases hold, per above). The
 0x40-0x7F high-byte exclusion ("decoded as contended memory, never floats")
-is an **M11.1 modeling choice, not a verified fact** — sources diverge:
-zx-rustrum floats *every* odd port read (its hardware-verified
-`floating_bus()` has no address exclusion), jsspeccy2 has no floating bus at
-all. M12.1 keeps the M11.1 behavior for consistency with the tested M11
-suite; M12.2 resolves it against hardware-sourced accounts or drops it.
+was an **M11.1 modeling choice, not a verified fact** — and **M12.2 dropped
+it**: every odd port read floats the fetch byte alike; the port's high byte
+only changes the contention timing (which C-pattern wait the access pays),
+never the bus value. The hardware-sourced accounts agree: zx-rustrum's
+hardware-verified `floating_bus()` takes no port at all; Ast Moore's
+floating-bus guide (tested on real hardware) reads 0x40FF and notes the MSB
+"is not particularly important"; the c.s.s FAQ describes the effect as the
+ULA introducing a delay (the C:1,C:1,C:1,C:1 contended-I/O pattern), not as a
+different bus value. `ula.floatingRead(t)` now takes no port; jsspeccy2 (no
+floating bus at all) remains the outlier.
 
 ## Open research items (resolve during the matching milestone)
 
 1. Exact ULA display fetch schedule + "screen hole" addresses — **RESOLVED in
    M12.1** (see "M12.1 research findings" above). The "screen hole" term itself
    could not be verified in any source and is treated as covered by the verified
-   schedule; M12.2's "screen-hole addresses" = the fetch-schedule addresses.
+   schedule; M12.2's "screen-hole addresses" = the fetch-schedule addresses,
+   which M12.2 then verified exhaustively (all 192 lines × 16 groups × 8
+   phases, bus + render paths). The 0x40-0x7F floating-bus exclusion that
+   hung over this item was dropped in M12.2 (see above).
 2. INT hold duration and exact within-line phase; whether the 32 T figure is
    universally accepted — M11.
 3. 128K port 0x7FFD bit 3 vs the 0x4000–0x7FFF window (FAQ wording vs common

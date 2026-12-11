@@ -6,8 +6,9 @@
 // per-phase bus bytes, mid-frame write visibility, flash timing, the keyboard
 // matrix decode (incl. ghost-key AND semantics), the FE-latch border/speaker,
 // level-triggered INT acceptance, the ROM slot and the floating-bus wiring.
-// The exhaustive fetch-schedule sweep and the hardware-verified edge cases
-// (screen-hole addresses, the 0x40-0x7F floating-bus question) are M12.2.
+// The exhaustive fetch-schedule sweep, the per-row matrix decode and the
+// floating-bus resolution are M12.2 (test/machine48-m12.test.ts; the
+// 0x40-0x7F exclusion is dropped — see the last test below).
 
 import { describe, it, expect } from 'vitest';
 import { Machine48, FRAME_W, FRAME_H } from '../src/machines/zxspectrum/machine48';
@@ -390,11 +391,14 @@ describe('M12.1 — floating bus wiring', () => {
     expect(m.bus.in8(0xfefe, 0)).toBe(0xfd);
   });
 
-  it('high byte 0x40-0x7F never floats (M11.1 model choice, flagged for M12.2)', () => {
+  it('every odd port floats alike — the 0x40-0x7F exclusion is dropped (M12.2)', () => {
     const m = new Machine48();
     m.mem.write8(pixelAddr(0, 0), 0xa5);
-    m.lastAccessT = FIRST_WINDOW_T; // inside the window...
-    expect(m.bus.in8(0x40ff, 0)).toBe(0xff); // ...but excluded from floating
-    expect(m.bus.in8(0x7fff, 0)).toBe(0xff);
+    m.lastAccessT = FIRST_WINDOW_T; // inside the window, pixel phase of col 0
+    expect(m.bus.in8(0x00ff, 0)).toBe(0xa5);
+    expect(m.bus.in8(0x40ff, 0)).toBe(0xa5); // the high byte no longer excludes
+    expect(m.bus.in8(0x7fff, 0)).toBe(0xa5);
+    m.lastAccessT = 100; // outside any window: 0xFF regardless of port
+    expect(m.bus.in8(0x40ff, 0)).toBe(0xff);
   });
 });

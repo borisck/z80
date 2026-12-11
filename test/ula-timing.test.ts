@@ -70,7 +70,7 @@ class UlaBus implements Bus {
   write8(addr: number, v: number, _t: number): void { this.mem[addr & 0xffff] = v & 0xff; }
   in8(port: number, t: number): number {
     if ((port & 0xffff) === 0xfe) return 0xff; // ULA port: keyboard is M12
-    return this.ula.floatingRead(port, t);
+    return this.ula.floatingRead(t);
   }
   out8(_port: number, _v: number, _t: number): void { /* border latch: M12 */ }
   waitCycles(kind: 'mem' | 'io', addr: number, t: number): number {
@@ -347,7 +347,7 @@ describe('I/O contention end-to-end (IN/OUT (n),A = pc:4, pc+1:3, IO → transfe
     expect(cpu.step()).toBe(13 + 11);
   });
 
-  it('IN A,(40FF) — C:1,C:1,C:1,C:1: 6+5+4+3 = 18 wait → 31; value 0xFF (never floats)', () => {
+  it('IN A,(40FF) — C:1,C:1,C:1,C:1: 6+5+4+3 = 18 wait → 31; value 0xFF (fetch-byte hook disabled)', () => {
     const { cpu } = makeUlaCpu([0xdb, 0xff], {
       t0: 14328,
       setup: (c, _bus, ula) => { c.a = 0x40; ula.screenFetchByte = null; },
@@ -370,23 +370,23 @@ describe('I/O contention end-to-end (IN/OUT (n),A = pc:4, pc+1:3, IO → transfe
 describe('floating bus (ula.floatingRead)', () => {
   it('0xFF outside the screen windows', () => {
     const ula = new UlaTiming('early');
-    expect(ula.floatingRead(0x00ff, 5000)).toBe(0xff);   // pre-screen border
-    expect(ula.floatingRead(0x00ff, 14334)).toBe(0xff);  // one T before window
-    expect(ula.floatingRead(0x00ff, 14463)).toBe(0xff);  // window end → border
-    expect(ula.floatingRead(0x00ff, 60000)).toBe(0xff);  // post-screen
+    expect(ula.floatingRead(5000)).toBe(0xff);   // pre-screen border
+    expect(ula.floatingRead(14334)).toBe(0xff);  // one T before window
+    expect(ula.floatingRead(14463)).toBe(0xff);  // window end → border
+    expect(ula.floatingRead(60000)).toBe(0xff);  // post-screen
   });
 
   it('during screen fetch: the ULA’s current fetch byte (placeholder: rel >> 1)', () => {
     const ula = new UlaTiming('early');
     // Placeholder fetches one byte per 2 T of the 128-T window: rel 0,1 → 0;
     // rel 2,3 → 1; ... rel 126,127 → 63.
-    expect(ula.floatingRead(0x00ff, tAt(0))).toBe(0);
-    expect(ula.floatingRead(0x00ff, tAt(1))).toBe(0);
-    expect(ula.floatingRead(0x00ff, tAt(2))).toBe(1);
-    expect(ula.floatingRead(0x00ff, tAt(8))).toBe(4);
-    expect(ula.floatingRead(0x00ff, tAt(127))).toBe(63);
+    expect(ula.floatingRead(tAt(0))).toBe(0);
+    expect(ula.floatingRead(tAt(1))).toBe(0);
+    expect(ula.floatingRead(tAt(2))).toBe(1);
+    expect(ula.floatingRead(tAt(8))).toBe(4);
+    expect(ula.floatingRead(tAt(127))).toBe(63);
     // Line 1’s window restarts the fetch sequence (rel is per-window).
-    expect(ula.floatingRead(0x00ff, tAt(0, 1))).toBe(0);
+    expect(ula.floatingRead(tAt(0, 1))).toBe(0);
   });
 
   it('value range: any byte the ULA is fetching comes through; 0xFF otherwise', () => {
@@ -395,26 +395,29 @@ describe('floating bus (ula.floatingRead)', () => {
     // exact bit-level mix is a research item (M11.1 approximation). Whatever
     // the provider returns is the floating value — always 0..255.
     ula.screenFetchByte = () => 0xa5;
-    expect(ula.floatingRead(0x00ff, tAt(50))).toBe(0xa5);
+    expect(ula.floatingRead(tAt(50))).toBe(0xa5);
     ula.screenFetchByte = null; // disabled → always 0xFF
-    expect(ula.floatingRead(0x00ff, tAt(50))).toBe(0xff);
+    expect(ula.floatingRead(tAt(50))).toBe(0xff);
     // Sweep: every T of a window floats to a valid byte; every T outside
     // floats to 0xFF.
     ula.screenFetchByte = null;
     for (let t = 0; t < FRAME_T; t++) {
-      const v = ula.floatingRead(0x00ff, t);
+      const v = ula.floatingRead(t);
       expect(v).toBeGreaterThanOrEqual(0);
       expect(v).toBeLessThanOrEqual(255);
       if (!ula.isScreenFetch(t)) expect(v).toBe(0xff);
     }
   });
 
-  it('ports with high byte 0x40-0x7F never float (decoded/contended)', () => {
+  it('M12.2: the floating value is port-independent — the 0x40-0x7F high byte affects timing only', () => {
+    // The exclusion is gone: floatingRead takes no port, so every odd port
+    // floats the fetch byte alike. The high byte's only effect is the I/O
+    // contention pattern (C:1,C:3 / N:4 / C:1,C:3 / C:1,C:1,C:1,C:1 — pinned
+    // above); the end-to-end 0x40FF read lives in machine48.test.ts.
     const ula = new UlaTiming('early');
-    for (const port of [0x4000, 0x40ff, 0x5a3c, 0x7f00, 0x7fff]) {
-      expect(ula.floatingRead(port, tAt(0))).toBe(0xff);
-      expect(ula.floatingRead(port, tAt(8))).toBe(0xff);
-    }
+    ula.screenFetchByte = () => 0xa5;
+    expect(ula.floatingRead(tAt(0))).toBe(0xa5);
+    expect(ula.floatingRead(tAt(127))).toBe(0xa5);
   });
 });
 
