@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 
 const root = process.cwd();
-const port = Number(process.env.PORT ?? 8080);
+const port = Number(process.env.PORT ?? 8081);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
