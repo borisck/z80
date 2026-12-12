@@ -366,6 +366,15 @@ describe('DD/FD — indexed addressing', () => {
     expect(cy.cpu.ix).toBe(0xfffe);
     expect(docFlags(cy.cpu).C).toBe(true);
     expect(docFlags(cy.cpu).H).toBe(true);
+
+    // Regression (stale carry): C must be THIS add's carry-out, never the
+    // incoming C — same fix as Z80.addhl (see cpu.test.ts).
+    const stale = run([0xdd, 0x09], { setup: (c) => { c.f = F_C; c.ix = 0x000a; c.bc = 0x0001; } });
+    expect(stale.cpu.ix).toBe(0x000b);
+    expect(docFlags(stale.cpu).C).toBe(false);
+    const staleIy = run([0xfd, 0x09], { setup: (c) => { c.f = F_C; c.iy = 0x000a; c.bc = 0x0001; } });
+    expect(staleIy.cpu.iy).toBe(0x000b);
+    expect(docFlags(staleIy.cpu).C).toBe(false);
   });
 
   it('INC IX / DEC IX — no flags, wrap, 23 T', () => {

@@ -35,6 +35,7 @@ import { describe, it, expect } from 'vitest';
 import { existsSync, readFileSync } from 'node:fs';
 import { Machine48 } from '../src/machines/zxspectrum/machine48';
 import { KEY_MAP, CAPS_SHIFT } from '../src/machines/zxspectrum/keyboard';
+import { pixelAddr } from '../src/machines/zxspectrum/screen';
 
 const ROM_URL = new URL('../48.rom', import.meta.url);
 const romAvailable = existsSync(ROM_URL);
@@ -44,6 +45,7 @@ const A_LAST_K = 0x5c08; // LAST-K: the final code of the last keypress
 const A_FLAGS = 0x5c3b; // FLAGS (bit3: 0=K mode, 1=L mode)
 const A_MODE = 0x5c41; // MODE (0 = K/L/C modes)
 const A_E_LINE = 0x5c59; // E-LINE: pointer to the edit-line contents
+const A_CHARS = 0x5c36; // CHARS: base of the character set in use (= FONT-$20*8)
 
 /** Boot the real ROM to the settled editor (boot completes by ~5.75M T). */
 function bootSettled(): Machine48 {
@@ -142,5 +144,47 @@ describe.skipIf(!romAvailable)('M12 — real-ROM editor keyboard (K/L modes)', (
     // E-LINE (16-bit, little-endian) still points into the edit-line buffer.
     const eLine = m.mem.read8(A_E_LINE) | (m.mem.read8(A_E_LINE + 1) << 8);
     expect(eLine).toBeGreaterThan(0x3fff);
+  });
+
+  it('re-lists the committed line with correct line-number digits (stale-C regression)', () => {
+    // Regression for the "line-number digits print as random garbage" bug:
+    // ADD HL,rr preserved the *stale* carry flag instead of the carry-out,
+    // so the ROM's OUT_SP_1 trial-subtraction loop (add hl,bc / inc a /
+    // jr c,OUT_SP_1) ran away until an interrupt happened to clear C, and
+    // the printed "digit" was whatever A held — different on every ENTER.
+    // Z80.addhl now rebuilds C from the add itself.
+    //
+    // Type "10 p" (p = PRINT token in K mode) and press ENTER; the committed
+    // line is re-listed at the top of the screen. Row 0 layout, hand-computed
+    // from the ROM: OUT_NUM_2 prints the line number in a 4-column field with
+    // leading spaces ("  10"); OUT_LINE (1855) preloads D=$3E and prints the
+    // '>' current-line marker after the number; then the body follows — the
+    // typed space and the PRINT token expanded by PO_TABLE to "PRINT".
+    const m = bootSettled();
+    for (const ch of ['1', '0', ' ', 'p']) pressKey(m, ch);
+    pressKey(m, 'enter');
+    // Screen cells hold glyph pixel lines (the ROM's PR_ALL path composites
+    // character forms into the pixel-addressed display region): a cell's 8
+    // pixel bytes must equal the font glyph of the expected code. The font
+    // sits at CHARS + code*8 (CHARS = FONT-$20*8, initialised by the ROM).
+    const cell = (row: number, col: number): number[] => {
+      const out: number[] = [];
+      for (let y = 0; y < 8; y++) out.push(m.mem.read8(pixelAddr(row * 8 + y, col))!);
+      return out;
+    };
+    const glyph = (code: number): number[] => {
+      const base = m.mem.read8(A_CHARS)! | (m.mem.read8(A_CHARS + 1)! << 8);
+      const out: number[] = [];
+      for (let y = 0; y < 8; y++) out.push(m.mem.read8(base + code * 8 + y)!);
+      return out;
+    };
+    expect(cell(0, 2)).toEqual(glyph(0x31)); // '1' — garbage before the fix
+    expect(cell(0, 3)).toEqual(glyph(0x30)); // '0' — garbage before the fix
+    expect(cell(0, 4)).toEqual(glyph(0x3e)); // '>' current-line marker
+    expect(cell(0, 6)).toEqual(glyph(0x50)); // 'P' of the expanded PRINT
+    expect(cell(0, 7)).toEqual(glyph(0x52)); // 'R'
+    expect(cell(0, 8)).toEqual(glyph(0x49)); // 'I'
+    expect(cell(0, 9)).toEqual(glyph(0x4e)); // 'N'
+    expect(cell(0, 10)).toEqual(glyph(0x54)); // 'T'
   });
 });

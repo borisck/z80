@@ -383,7 +383,11 @@ export class Z80 {
   addhl(rr: number): void {
     const hl = this.hl;
     const res = (hl + rr) & 0xffff;
-    let fl = this.f & (F_C | F_PV);
+    // PV preserved; C/H/N are rebuilt from THIS add — C must be the carry-out
+    // (a stale C=1 has to be cleared when there is no carry). Keeping the old
+    // C (as `f & (F_C|F_PV)` did) makes trial-subtraction loops like the ROM's
+    // OUT_SP_1 (add hl,bc / inc a / jr c) run away until an interrupt clears C.
+    let fl = this.f & F_PV;
     if (((hl & 0x0fff) + (rr & 0x0fff)) > 0x0fff) fl |= F_H;
     if (hl + rr > 0xffff) fl |= F_C;
     this.hl = res;

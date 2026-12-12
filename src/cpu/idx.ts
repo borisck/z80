@@ -29,7 +29,7 @@ function signed(v: number): number {
 function addhlIdx(cpu: Z80, prefix: 0xdd | 0xfd, rr: number): void {
   const idx = prefix === 0xdd ? cpu.ix : cpu.iy;
   const res = (idx + rr) & 0xffff;
-  let fl = cpu.f & (F_C | F_PV);
+  let fl = cpu.f & F_PV; // C rebuilt from this add (see Z80.addhl)
   if (((idx & 0x0fff) + (rr & 0x0fff)) > 0x0fff) fl |= F_H;
   if (idx + rr > 0xffff) fl |= F_C;
   if (prefix === 0xdd) cpu.ix = res; else cpu.iy = res;

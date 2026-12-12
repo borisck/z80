@@ -122,6 +122,22 @@ describe('16-bit ops', () => {
     expect(flags(xy.cpu).X3).toBe(true); // bit 3 of 0x18
     expect(flags(xy.cpu).Y5).toBe(false); // bit 5 of 0x18 clear
   });
+
+  it('ADD HL,rr — stale C is cleared by the carry-out (ROM digit-garbage regression)', () => {
+    // The 48K ROM's OUT_SP_1 trial-subtraction loop is `add hl,bc / inc a /
+    // jr c,OUT_SP_1` — it relies on C being THIS add's carry-out. Preserving
+    // the incoming C (a stale C=1 from e.g. a preceding CP) made the loop run
+    // away and print garbage line-number digits. C must be rebuilt from the
+    // add; PV is the one flag ADD HL,rr carries over from the incoming F.
+    const stale = run([0x09], { setup: (c2) => { c2.f = F_C; c2.hl = 0x000a; c2.bc = 0x0001; } });
+    expect(stale.cpu.hl).toBe(0x000b);
+    expect(docFlags(stale.cpu).C).toBe(false); // no carry-out → C cleared
+    const staleCy = run([0x09], { setup: (c2) => { c2.f = F_C; c2.hl = 0xffff; c2.bc = 0x0001; } });
+    expect(docFlags(staleCy.cpu).C).toBe(true); // carry-out → C stays set
+    const pv = run([0x09], { setup: (c2) => { c2.f = F_C | F_PV; c2.hl = 0x000a; c2.bc = 0x0001; } });
+    expect(docFlags(pv.cpu).PV).toBe(true); // PV preserved across ADD HL,rr
+    expect(docFlags(pv.cpu).C).toBe(false);
+  });
 });
 
 describe('INC r / DEC r', () => {
